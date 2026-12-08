@@ -34,6 +34,7 @@ import com.example.smbserver.model.ServerConfig
 import com.example.smbserver.model.ShareConfig
 import com.example.smbserver.model.UserConfig
 import com.example.smbserver.service.SmbForegroundService
+import com.example.smbserver.smb.NtlmCrypto
 import com.example.smbserver.ui.SharesAdapter
 import com.example.smbserver.ui.UsersAdapter
 import com.example.smbserver.util.PasswordHasher
@@ -558,7 +559,14 @@ class MainActivity : AppCompatActivity() {
             else -> return showSnackbar("请填写口令")
         }
 
-        configManager.upsertUser(UserConfig(username, passwordHash, level))
+        // SMB2 会话认证用的是 NT Hash，改口令时必须一并重算，否则旧账号无法登录
+        val ntHash = when {
+            password.isNotEmpty() -> NtlmCrypto.ntHashHex(password)
+            original != null -> original.ntHash
+            else -> ""
+        }
+
+        configManager.upsertUser(UserConfig(username, passwordHash, level, ntHash))
         if (isBound) smbService?.applyUsers(configManager.users.value)
         dialog.dismiss()
         showSnackbar("已保存用户：$username")

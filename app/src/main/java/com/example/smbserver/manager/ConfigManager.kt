@@ -200,6 +200,7 @@ class ConfigManager private constructor(context: Context) {
             array.put(JSONObject().apply {
                 put("username", user.username)
                 put("passwordHash", user.passwordHash)
+                put("ntHash", user.ntHash)
                 put("permissionLevel", user.permissionLevel.name)
             })
         }
@@ -219,7 +220,8 @@ class ConfigManager private constructor(context: Context) {
                 passwordHash = item.optString("passwordHash").ifEmpty { item.optString("password") },
                 permissionLevel = runCatching {
                     PermissionLevel.valueOf(item.getString("permissionLevel"))
-                }.getOrDefault(PermissionLevel.READ_WRITE)
+                }.getOrDefault(PermissionLevel.READ_WRITE),
+                ntHash = item.optString("ntHash")
             )
         }
         } catch (e: Exception) {
@@ -312,7 +314,11 @@ class ConfigManager private constructor(context: Context) {
                 passwordHash = if (PasswordHasher.isHashed(stored)) stored else PasswordHasher.hash(stored),
                 permissionLevel = runCatching {
                     PermissionLevel.valueOf(item.getString("permissionLevel"))
-                }.getOrDefault(PermissionLevel.READ_WRITE)
+                }.getOrDefault(PermissionLevel.READ_WRITE),
+                // 导入的是明文时顺手算出 NT Hash；已经哈希的旧数据只能留空，由用户重设口令
+                ntHash = item.optString("ntHash").ifEmpty {
+                    if (PasswordHasher.isHashed(stored)) "" else com.example.smbserver.smb.NtlmCrypto.ntHashHex(stored)
+                }
             )
         })
         true
