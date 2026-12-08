@@ -1,5 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
 
-    <style name="Theme.SMBserver" parent="android:Theme.Material.Light.NoActionBar" />
+    <!-- AppCompatActivity 要求 AppCompat 系主题；Material3 主题已继承，否则启动即崩。 -->
+    <style name="Theme.SMBserver" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/primary</item>
+        <item name="colorPrimaryDark">@color/primary_dark</item>
+        <item name="colorSecondary">@color/secondary</item>
+        <item name="android:statusBarColor">@color/primary_dark</item>
+    </style>
+
 </resources>

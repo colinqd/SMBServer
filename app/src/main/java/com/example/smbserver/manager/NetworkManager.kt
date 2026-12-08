@@ -2,159 +2,134 @@ package com.example.smbserver.manager
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
-import android.net.wifi.WifiInfo
-import android.net.wifi.WifiManager
-import android.os.Build
-import android.text.format.Formatter
 import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import java.net.Inet4Address
+import java.net.InetAddress
 
+/**
+ * 网络状态与本机地址。
+ *
+ * 地址获取改用 [ConnectivityManager.getLinkProperties]，不再依赖已废弃的
+ * `WifiManager.connectionInfo.ipAddress`，因此 Wi-Fi / 以太网 / USB 网络都能拿到地址。
+ */
 class NetworkManager(private val context: Context) {
 
-    private val TAG = "NetworkManager"
-    
-    private val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-    private val wifiManager = context.getSystemService(Context.WIFI_SERVICE) as WifiManager
-    
+    private val tag = "NetworkManager"
+    private val connectivityManager =
+        context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+
     private val _networkState = MutableStateFlow<NetworkState>(NetworkState.Disconnected)
     val networkState: StateFlow<NetworkState> = _networkState
-    
+
     private val _ipAddress = MutableStateFlow<String?>(null)
     val ipAddress: StateFlow<String?> = _ipAddress
-    
-    private val _ssid = MutableStateFlow<String?>(null)
-    val ssid: StateFlow<String?> = _ssid
 
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     data class NetworkInfo(
         val ipAddress: String?,
-        val ssid: String?,
         val isWifi: Boolean,
         val isEthernet: Boolean
     )
 
     sealed class NetworkState {
-        object Disconnected : NetworkState()
+        data object Disconnected : NetworkState()
         data class Connected(val info: NetworkInfo) : NetworkState()
-        object Connecting : NetworkState()
     }
 
     fun startMonitoring() {
+        if (networkCallback != null) return
         val request = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
-        
-        networkCallback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                Log.i(TAG, "Network available: $network")
-                updateNetworkInfo()
-            }
-            
-            override fun onLost(network: Network) {
-                Log.i(TAG, "Network lost: $network")
-                _networkState.value = NetworkState.Disconnected
-                _ipAddress.value = null
-                _ssid.value = null
-            }
-            
-            override fun onCapabilitiesChanged(
-                network: Network,
-                networkCapabilities: NetworkCapabilities
-            ) {
-                updateNetworkInfo()
-            }
+
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = refresh()
+            override fun onLost(network: Network) = refresh()
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = refresh()
+            override fun onLinkPropertiesChanged(network: Network, props: LinkProperties) = refresh()
         }
-        
-        connectivityManager.registerNetworkCallback(request, networkCallback!!)
-        updateNetworkInfo()
+        networkCallback = callback
+        runCatching { connectivityManager.registerNetworkCallback(request, callback) }
+            .onFailure {
+                Log.w(tag, "注册网络回调失败", it)
+                networkCallback = null
+            }
+        refresh()
     }
 
     fun stopMonitoring() {
-        networkCallback?.let {
-            connectivityManager.unregisterNetworkCallback(it)
+        networkCallback?.let { callback ->
+            runCatching { connectivityManager.unregisterNetworkCallback(callback) }
         }
         networkCallback = null
     }
 
-    private fun updateNetworkInfo() {
-        val activeNetwork = connectivityManager.activeNetwork
-        val capabilities = connectivityManager.getNetworkCapabilities(activeNetwork)
-        
-        if (activeNetwork == null || capabilities == null) {
-            _networkState.value = NetworkState.Disconnected
-            _ipAddress.value = null
-            _ssid.value = null
-            return
-        }
-        
-        val isWifi = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-        val isEthernet = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
-        
-        val ip = getLocalIpAddress()
-        val currentSsid = if (isWifi) getCurrentSsid() else null
-        
+    private fun refresh() {
+        val network = connectivityManager.activeNetwork
+        val caps = connectivityManager.getNetworkCapabilities(network)
+        val ip = getLocalIpv4(context)
+
         _ipAddress.value = ip
-        _ssid.value = currentSsid
-        
-        _networkState.value = NetworkState.Connected(
-            NetworkInfo(
-                ipAddress = ip,
-                ssid = currentSsid,
-                isWifi = isWifi,
-                isEthernet = isEthernet
-            )
-        )
-    }
-
-    fun getLocalIpAddress(): String? {
-        val wifiInfo = wifiManager.connectionInfo
-        val ipAddress = wifiInfo.ipAddress
-        
-        return if (ipAddress != 0) {
-            Formatter.formatIpAddress(ipAddress)
+        _networkState.value = if (network == null || caps == null) {
+            NetworkState.Disconnected
         } else {
-            null
+            NetworkState.Connected(
+                NetworkInfo(
+                    ipAddress = ip,
+                    isWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+                    isEthernet = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                )
+            )
         }
-    }
-
-    private fun getCurrentSsid(): String? {
-        return try {
-            val wifiInfo = wifiManager.connectionInfo
-            wifiInfo.ssid?.removeSurrounding("\"")
-        } catch (e: Exception) {
-            Log.e(TAG, "Error getting SSID", e)
-            null
-        }
-    }
-
-    fun isWifiConnected(): Boolean {
-        val capabilities = connectivityManager.getNetworkCapabilities(connectivityManager.activeNetwork)
-        return capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ?: false
-    }
-
-    fun isEthernetConnected(): Boolean {
-        val capabilities = connectivityManager.getNetworkCapabilities(connectivityManager.activeNetwork)
-        return capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ?: false
-    }
-
-    fun hasInternetConnection(): Boolean {
-        val capabilities = connectivityManager.getNetworkCapabilities(connectivityManager.activeNetwork)
-        return capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ?: false
     }
 
     fun getNetworkInfo(): NetworkInfo {
-        val capabilities = connectivityManager.getNetworkCapabilities(connectivityManager.activeNetwork)
-        
+        val caps = connectivityManager.getNetworkCapabilities(connectivityManager.activeNetwork)
         return NetworkInfo(
             ipAddress = _ipAddress.value,
-            ssid = _ssid.value,
-            isWifi = capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ?: false,
-            isEthernet = capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ?: false
+            isWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ?: false,
+            isEthernet = caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ?: false
         )
+    }
+
+    companion object {
+        /** 取当前活动网络的第一个 IPv4 地址；拿不到返回 null。 */
+        fun getLocalIpv4(context: Context): String? {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return null
+            val network = cm.activeNetwork ?: return null
+            val props: LinkProperties = cm.getLinkProperties(network) ?: return null
+
+            return props.linkAddresses
+                .asSequence()
+                .map { it.address }
+                .filterIsInstance<Inet4Address>()
+                .firstOrNull { !it.isLoopbackAddress && !it.isLinkLocalAddress }
+                ?.hostAddress
+                ?: fallbackIpv4()
+        }
+
+        /** 兼容部分厂商 ROM：枚举本机网卡地址。 */
+        private fun fallbackIpv4(): String? = runCatching {
+            java.net.NetworkInterface.getNetworkInterfaces()
+                ?.toList()
+                ?.asSequence()
+                ?.filter { it.isUp && !it.isLoopback }
+                ?.flatMap { it.inetAddresses.asSequence() }
+                ?.filterIsInstance<Inet4Address>()
+                ?.firstOrNull { !it.isLoopbackAddress && !it.isLinkLocalAddress }
+                ?.hostAddress
+        }.getOrNull()
+
+        @Suppress("unused")
+        private fun isUsable(address: InetAddress): Boolean =
+            !address.isLoopbackAddress && !address.isLinkLocalAddress
     }
 }

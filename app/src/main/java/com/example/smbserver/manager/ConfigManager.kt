@@ -6,28 +6,44 @@ import com.example.smbserver.model.PermissionLevel
 import com.example.smbserver.model.ServerConfig
 import com.example.smbserver.model.ShareConfig
 import com.example.smbserver.model.UserConfig
-import com.example.smbserver.receiver.BootReceiver
+import com.example.smbserver.util.PasswordHasher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 
-class ConfigManager(private val context: Context) {
+/**
+ * 进程内唯一的配置数据源（SharedPreferences 缓存层）。
+ *
+ * 约定：
+ * - Activity / Service / Receiver 均通过 [getInstance] 取同一实例，不再各自 new。
+ * - 口令只存 PBKDF2 派生值；旧版本遗留的明文在首次加载时自动迁移。
+ * - 对外导出的配置默认不含口令。
+ */
+class ConfigManager private constructor(context: Context) {
 
-    private val prefs: SharedPreferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    
+    private val prefs: SharedPreferences =
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
     private val _serverConfig = MutableStateFlow(loadServerConfig())
     val serverConfig: StateFlow<ServerConfig> = _serverConfig
-    
+
     private val _shares = MutableStateFlow(loadShares())
     val shares: StateFlow<List<ShareConfig>> = _shares
-    
+
     private val _users = MutableStateFlow(loadUsers())
     val users: StateFlow<List<UserConfig>> = _users
 
+    private val _autoStart = MutableStateFlow(boolPref(KEY_AUTO_START, false))
+    val autoStart: StateFlow<Boolean> = _autoStart
+
+    init {
+        migrateLegacyPasswords()
+    }
+
     companion object {
         const val PREFS_NAME = "smb_server_config"
-        
+
         const val KEY_PORT = "port"
         const val KEY_SERVER_NAME = "server_name"
         const val KEY_WORKGROUP = "workgroup"
@@ -36,13 +52,24 @@ class ConfigManager(private val context: Context) {
         const val KEY_AUTO_START = "auto_start"
         const val KEY_SHARES = "shares"
         const val KEY_USERS = "users"
-        
+
         const val DEFAULT_PORT = 4450
         const val DEFAULT_SERVER_NAME = "ANDROID-SMB"
         const val DEFAULT_WORKGROUP = "WORKGROUP"
         const val DEFAULT_MAX_CONNECTIONS = 10
+
+        @Volatile
+        private var instance: ConfigManager? = null
+
+        fun getInstance(context: Context): ConfigManager =
+            instance ?: synchronized(this) {
+                instance ?: ConfigManager(context).also { instance = it }
+            }
     }
 
+    // ---------------------------------------------------------------- 服务器配置
+
+    @Synchronized
     fun saveServerConfig(config: ServerConfig) {
         prefs.edit()
             .putInt(KEY_PORT, config.port)
@@ -51,55 +78,78 @@ class ConfigManager(private val context: Context) {
             .putInt(KEY_MAX_CONNECTIONS, config.maxConnections)
             .putBoolean(KEY_ALLOW_ANONYMOUS, config.allowAnonymous)
             .apply()
-        
         _serverConfig.value = config
     }
 
-    private fun loadServerConfig(): ServerConfig {
-        return ServerConfig(
-            port = prefs.getInt(KEY_PORT, DEFAULT_PORT),
-            serverName = prefs.getString(KEY_SERVER_NAME, DEFAULT_SERVER_NAME) ?: DEFAULT_SERVER_NAME,
-            workgroup = prefs.getString(KEY_WORKGROUP, DEFAULT_WORKGROUP) ?: DEFAULT_WORKGROUP,
-            maxConnections = prefs.getInt(KEY_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS),
-            allowAnonymous = prefs.getBoolean(KEY_ALLOW_ANONYMOUS, false)
-        )
+    private fun loadServerConfig(): ServerConfig = ServerConfig(
+        port = intPref(KEY_PORT, DEFAULT_PORT).coerceIn(1024, 65535),
+        serverName = stringPref(KEY_SERVER_NAME, DEFAULT_SERVER_NAME).ifBlank { DEFAULT_SERVER_NAME },
+        workgroup = stringPref(KEY_WORKGROUP, DEFAULT_WORKGROUP).ifBlank { DEFAULT_WORKGROUP },
+        maxConnections = intPref(KEY_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS).coerceIn(1, 128),
+        allowAnonymous = boolPref(KEY_ALLOW_ANONYMOUS, false)
+    )
+
+    // 旧版本/手工修改过的 prefs 可能出现类型不一致（例如 port 存成 String），
+    // 直接 getInt 会抛 ClassCastException 并导致启动即崩，这里统一容错。
+    private fun intPref(key: String, def: Int): Int = try {
+        prefs.getInt(key, def)
+    } catch (e: ClassCastException) {
+        prefs.getString(key, null)?.trim()?.toIntOrNull() ?: def
     }
 
-    fun saveAutoStart(enabled: Boolean) {
-        prefs.edit()
-            .putBoolean(BootReceiver.KEY_AUTO_START, enabled)
-            .apply()
+    private fun stringPref(key: String, def: String): String = runCatching {
+        prefs.getString(key, def) ?: def
+    }.getOrElse { runCatching { prefs.getInt(key, 0).toString() }.getOrDefault(def) }
+
+    private fun boolPref(key: String, def: Boolean): Boolean = try {
+        prefs.getBoolean(key, def)
+    } catch (e: ClassCastException) {
+        prefs.getString(key, null)?.toBooleanStrictOrNull() ?: def
     }
 
-    fun isAutoStartEnabled(): Boolean {
-        return prefs.getBoolean(BootReceiver.KEY_AUTO_START, false)
+    @Synchronized
+    fun setAutoStart(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_START, enabled).apply()
+        _autoStart.value = enabled
     }
 
-    fun addShare(share: ShareConfig) {
-        val currentShares = _shares.value.toMutableList()
-        currentShares.add(share)
-        saveShares(currentShares)
+    fun isAutoStartEnabled(): Boolean = _autoStart.value
+
+    // ---------------------------------------------------------------- 共享目录
+
+    @Synchronized
+    fun addShare(share: ShareConfig): Boolean {
+        if (_shares.value.any { it.shareName.equals(share.shareName, ignoreCase = true) }) return false
+        saveShares(_shares.value + share)
+        return true
     }
 
-    fun updateShare(shareName: String, share: ShareConfig) {
-        val currentShares = _shares.value.toMutableList()
-        val index = currentShares.indexOfFirst { it.shareName == shareName }
+    @Synchronized
+    fun updateShare(originalName: String, share: ShareConfig) {
+        val list = _shares.value.toMutableList()
+        val index = list.indexOfFirst { it.shareName.equals(originalName, ignoreCase = true) }
         if (index >= 0) {
-            currentShares[index] = share
-            saveShares(currentShares)
+            list[index] = share
+            saveShares(list)
         }
     }
 
+    @Synchronized
     fun removeShare(shareName: String) {
-        val currentShares = _shares.value.toMutableList()
-        currentShares.removeAll { it.shareName == shareName }
-        saveShares(currentShares)
+        saveShares(_shares.value.filterNot { it.shareName.equals(shareName, ignoreCase = true) })
+    }
+
+    @Synchronized
+    fun setShareEnabled(shareName: String, enabled: Boolean) {
+        saveShares(_shares.value.map {
+            if (it.shareName.equals(shareName, ignoreCase = true)) it.copy(isEnabled = enabled) else it
+        })
     }
 
     private fun saveShares(shares: List<ShareConfig>) {
-        val jsonArray = JSONArray()
+        val array = JSONArray()
         shares.forEach { share ->
-            jsonArray.put(JSONObject().apply {
+            array.put(JSONObject().apply {
                 put("shareName", share.shareName)
                 put("path", share.path)
                 put("isReadOnly", share.isReadOnly)
@@ -107,96 +157,101 @@ class ConfigManager(private val context: Context) {
                 put("description", share.description)
             })
         }
-        
-        prefs.edit()
-            .putString(KEY_SHARES, jsonArray.toString())
-            .apply()
-        
+        prefs.edit().putString(KEY_SHARES, array.toString()).apply()
         _shares.value = shares
     }
 
     private fun loadShares(): List<ShareConfig> {
-        val sharesJson = prefs.getString(KEY_SHARES, null) ?: return emptyList()
-        
+        val json = prefs.getString(KEY_SHARES, null) ?: return emptyList()
         return try {
-            val jsonArray = JSONArray(sharesJson)
-            (0 until jsonArray.length()).map { i ->
-                val json = jsonArray.getJSONObject(i)
-                ShareConfig(
-                    shareName = json.getString("shareName"),
-                    path = json.getString("path"),
-                    isReadOnly = json.optBoolean("isReadOnly", false),
-                    isEnabled = json.optBoolean("isEnabled", true),
-                    description = json.optString("description", "")
-                )
-            }
+        val array = JSONArray(json)
+        (0 until array.length()).map { i ->
+            val item = array.getJSONObject(i)
+            ShareConfig(
+                shareName = item.getString("shareName"),
+                path = item.getString("path"),
+                isReadOnly = item.optBoolean("isReadOnly", false),
+                isEnabled = item.optBoolean("isEnabled", true),
+                description = item.optString("description", "")
+            )
+        }
         } catch (e: Exception) {
             emptyList()
         }
     }
 
-    fun addUser(user: UserConfig) {
-        val currentUsers = _users.value.toMutableList()
-        currentUsers.removeAll { it.username == user.username }
-        currentUsers.add(user)
-        saveUsers(currentUsers)
+    // ---------------------------------------------------------------- 用户
+
+    /** 新增或按用户名覆盖（passwordHash 必须是已哈希值，明文请先经 [PasswordHasher.hash]）。 */
+    @Synchronized
+    fun upsertUser(user: UserConfig) {
+        val list = _users.value.filterNot { it.username == user.username } + user
+        saveUsers(list)
     }
 
+    @Synchronized
     fun removeUser(username: String) {
-        val currentUsers = _users.value.toMutableList()
-        currentUsers.removeAll { it.username == username }
-        saveUsers(currentUsers)
+        saveUsers(_users.value.filterNot { it.username == username })
     }
 
     private fun saveUsers(users: List<UserConfig>) {
-        val jsonArray = JSONArray()
+        val array = JSONArray()
         users.forEach { user ->
-            jsonArray.put(JSONObject().apply {
+            array.put(JSONObject().apply {
                 put("username", user.username)
-                put("password", user.password)
+                put("passwordHash", user.passwordHash)
                 put("permissionLevel", user.permissionLevel.name)
             })
         }
-        
-        prefs.edit()
-            .putString(KEY_USERS, jsonArray.toString())
-            .apply()
-        
+        prefs.edit().putString(KEY_USERS, array.toString()).apply()
         _users.value = users
     }
 
     private fun loadUsers(): List<UserConfig> {
-        val usersJson = prefs.getString(KEY_USERS, null) ?: return emptyList()
-        
+        val json = prefs.getString(KEY_USERS, null) ?: return emptyList()
         return try {
-            val jsonArray = JSONArray(usersJson)
-            (0 until jsonArray.length()).map { i ->
-                val json = jsonArray.getJSONObject(i)
-                UserConfig(
-                    username = json.getString("username"),
-                    password = json.getString("password"),
-                    permissionLevel = try {
-                        PermissionLevel.valueOf(json.getString("permissionLevel"))
-                    } catch (e: Exception) {
-                        PermissionLevel.READ_WRITE
-                    }
-                )
-            }
+        val array = JSONArray(json)
+        (0 until array.length()).map { i ->
+            val item = array.getJSONObject(i)
+            UserConfig(
+                username = item.getString("username"),
+                // 兼容旧字段名 password；新字段为 passwordHash
+                passwordHash = item.optString("passwordHash").ifEmpty { item.optString("password") },
+                permissionLevel = runCatching {
+                    PermissionLevel.valueOf(item.getString("permissionLevel"))
+                }.getOrDefault(PermissionLevel.READ_WRITE)
+            )
+        }
         } catch (e: Exception) {
             emptyList()
         }
     }
 
-    fun exportConfig(): String {
+    /** 把历史版本遗留的明文口令就地升级为哈希。 */
+    @Synchronized
+    private fun migrateLegacyPasswords() {
+        val legacy = _users.value.filter { it.passwordHash.isNotEmpty() && !PasswordHasher.isHashed(it.passwordHash) }
+        if (legacy.isEmpty()) return
+        saveUsers(_users.value.map { user ->
+            if (legacy.any { it.username == user.username }) {
+                user.copy(passwordHash = PasswordHasher.hash(user.passwordHash))
+            } else user
+        })
+    }
+
+    // ---------------------------------------------------------------- 导入导出
+
+    /** 导出配置 JSON；[includeSecrets] 为 false 时口令字段被剔除。 */
+    fun exportConfig(includeSecrets: Boolean = false): String {
+        val server = _serverConfig.value
         val config = JSONObject().apply {
             put("server", JSONObject().apply {
-                put("port", _serverConfig.value.port)
-                put("serverName", _serverConfig.value.serverName)
-                put("workgroup", _serverConfig.value.workgroup)
-                put("maxConnections", _serverConfig.value.maxConnections)
-                put("allowAnonymous", _serverConfig.value.allowAnonymous)
+                put("port", server.port)
+                put("serverName", server.serverName)
+                put("workgroup", server.workgroup)
+                put("maxConnections", server.maxConnections)
+                put("allowAnonymous", server.allowAnonymous)
             })
-            
             put("shares", JSONArray().apply {
                 _shares.value.forEach { share ->
                     put(JSONObject().apply {
@@ -208,76 +263,69 @@ class ConfigManager(private val context: Context) {
                     })
                 }
             })
-            
             put("users", JSONArray().apply {
                 _users.value.forEach { user ->
                     put(JSONObject().apply {
                         put("username", user.username)
-                        put("password", user.password)
                         put("permissionLevel", user.permissionLevel.name)
+                        if (includeSecrets) put("passwordHash", user.passwordHash)
                     })
                 }
             })
         }
-        
         return config.toString(2)
     }
 
-    fun importConfig(jsonString: String): Boolean {
-        return try {
-            val config = JSONObject(jsonString)
-            
-            val serverJson = config.getJSONObject("server")
-            saveServerConfig(
-                ServerConfig(
-                    port = serverJson.getInt("port"),
-                    serverName = serverJson.getString("serverName"),
-                    workgroup = serverJson.getString("workgroup"),
-                    maxConnections = serverJson.getInt("maxConnections"),
-                    allowAnonymous = serverJson.getBoolean("allowAnonymous")
-                )
+    @Synchronized
+    fun importConfig(jsonString: String): Boolean = try {
+        val config = JSONObject(jsonString)
+        val serverJson = config.getJSONObject("server")
+        saveServerConfig(
+            ServerConfig(
+                port = serverJson.getInt("port"),
+                serverName = serverJson.getString("serverName"),
+                workgroup = serverJson.optString("workgroup", DEFAULT_WORKGROUP),
+                maxConnections = serverJson.optInt("maxConnections", DEFAULT_MAX_CONNECTIONS),
+                allowAnonymous = serverJson.optBoolean("allowAnonymous", false)
             )
-            
-            val sharesArray = config.getJSONArray("shares")
-            val sharesList = mutableListOf<ShareConfig>()
-            for (i in 0 until sharesArray.length()) {
-                val shareJson = sharesArray.getJSONObject(i)
-                sharesList.add(
-                    ShareConfig(
-                        shareName = shareJson.getString("shareName"),
-                        path = shareJson.getString("path"),
-                        isReadOnly = shareJson.optBoolean("isReadOnly", false),
-                        isEnabled = shareJson.optBoolean("isEnabled", true),
-                        description = shareJson.optString("description", "")
-                    )
-                )
-            }
-            saveShares(sharesList)
-            
-            val usersArray = config.getJSONArray("users")
-            val usersList = mutableListOf<UserConfig>()
-            for (i in 0 until usersArray.length()) {
-                val userJson = usersArray.getJSONObject(i)
-                usersList.add(
-                    UserConfig(
-                        username = userJson.getString("username"),
-                        password = userJson.getString("password"),
-                        permissionLevel = PermissionLevel.valueOf(userJson.getString("permissionLevel"))
-                    )
-                )
-            }
-            saveUsers(usersList)
-            
-            true
-        } catch (e: Exception) {
-            false
-        }
+        )
+
+        val sharesArray = config.optJSONArray("shares") ?: JSONArray()
+        saveShares((0 until sharesArray.length()).map { i ->
+            val item = sharesArray.getJSONObject(i)
+            ShareConfig(
+                shareName = item.getString("shareName"),
+                path = item.getString("path"),
+                isReadOnly = item.optBoolean("isReadOnly", false),
+                isEnabled = item.optBoolean("isEnabled", true),
+                description = item.optString("description", "")
+            )
+        })
+
+        val usersArray = config.optJSONArray("users") ?: JSONArray()
+        saveUsers((0 until usersArray.length()).mapNotNull { i ->
+            val item = usersArray.getJSONObject(i)
+            val stored = item.optString("passwordHash").ifEmpty { item.optString("password") }
+            if (stored.isEmpty()) return@mapNotNull null
+            UserConfig(
+                username = item.getString("username"),
+                passwordHash = if (PasswordHasher.isHashed(stored)) stored else PasswordHasher.hash(stored),
+                permissionLevel = runCatching {
+                    PermissionLevel.valueOf(item.getString("permissionLevel"))
+                }.getOrDefault(PermissionLevel.READ_WRITE)
+            )
+        })
+        true
+    } catch (e: Exception) {
+        false
     }
 
+    @Synchronized
     fun clearAllConfig() {
         prefs.edit().clear().apply()
         _serverConfig.value = ServerConfig()
         _shares.value = emptyList()
         _users.value = emptyList()
+        _autoStart.value = false
     }
 }

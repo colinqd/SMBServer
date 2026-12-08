@@ -12,11 +12,9 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.IBinder
 import android.provider.Settings
-import android.view.LayoutInflater
-import android.view.View
-import android.view.ViewGroup
+import android.view.Menu
+import android.view.MenuItem
 import android.widget.ArrayAdapter
-import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -25,11 +23,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
-import androidx.recyclerview.widget.RecyclerView
 import com.example.smbserver.databinding.ActivityMainBinding
 import com.example.smbserver.databinding.DialogAddShareBinding
 import com.example.smbserver.databinding.DialogAddUserBinding
-import com.example.smbserver.databinding.ItemShareBinding
+import com.example.smbserver.databinding.DialogSettingsBinding
 import com.example.smbserver.manager.ConfigManager
 import com.example.smbserver.manager.NetworkManager
 import com.example.smbserver.model.PermissionLevel
@@ -37,6 +34,10 @@ import com.example.smbserver.model.ServerConfig
 import com.example.smbserver.model.ShareConfig
 import com.example.smbserver.model.UserConfig
 import com.example.smbserver.service.SmbForegroundService
+import com.example.smbserver.ui.SharesAdapter
+import com.example.smbserver.ui.UsersAdapter
+import com.example.smbserver.util.PasswordHasher
+import com.example.smbserver.util.StorageUtils
 import com.google.android.material.snackbar.Snackbar
 import kotlinx.coroutines.launch
 
@@ -45,19 +46,21 @@ class MainActivity : AppCompatActivity() {
     private lateinit var viewBinding: ActivityMainBinding
     private lateinit var configManager: ConfigManager
     private lateinit var networkManager: NetworkManager
-    
+
     private var smbService: SmbForegroundService? = null
     private var isBound = false
-    
+
     private lateinit var sharesAdapter: SharesAdapter
     private lateinit var usersAdapter: UsersAdapter
 
+    private val permissionLevels: List<PermissionLevel> get() = PermissionLevel.entries
+
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-            val binder = service as SmbForegroundService.LocalBinder
+            val binder = service as? SmbForegroundService.LocalBinder ?: return
             smbService = binder.getService()
             isBound = true
-            updateUiFromService()
+            renderStatus()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -69,19 +72,22 @@ class MainActivity : AppCompatActivity() {
     private val storagePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { permissions ->
-        val allGranted = permissions.entries.all { it.value }
-        if (!allGranted) {
+        if (permissions.values.any { !it }) {
             showSnackbar("需要存储权限才能共享文件")
         }
+    }
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) showSnackbar("未授予通知权限，前台服务状态将不可见")
     }
 
     private val manageStorageLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            if (!Environment.isExternalStorageManager()) {
-                showSnackbar("需要所有文件访问权限")
-            }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+            showSnackbar("未授予所有文件访问权限，部分目录将无法共享")
         }
     }
 
@@ -96,20 +102,22 @@ class MainActivity : AppCompatActivity() {
         viewBinding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(viewBinding.root)
 
-        configManager = ConfigManager(this)
+        configManager = ConfigManager.getInstance(this)
         networkManager = NetworkManager(this)
 
         setupViews()
         setupObservers()
-        checkPermissions()
+        requestRuntimePermissions()
     }
+
+    // ------------------------------------------------------------------ 初始化
 
     private fun setupViews() {
         setSupportActionBar(viewBinding.toolbar)
 
         sharesAdapter = SharesAdapter(
-            onEditClick = { share -> showEditShareDialog(share) },
-            onDeleteClick = { share -> deleteShare(share) }
+            onEditClick = { share -> showShareDialog(share) },
+            onDeleteClick = { share -> confirmDeleteShare(share) }
         )
         viewBinding.rvShares.apply {
             layoutManager = LinearLayoutManager(this@MainActivity)
@@ -117,443 +125,401 @@ class MainActivity : AppCompatActivity() {
         }
 
         usersAdapter = UsersAdapter(
-            onEditClick = { user -> showEditUserDialog(user) },
-            onDeleteClick = { user -> deleteUser(user) }
+            onEditClick = { user -> showUserDialog(user) },
+            onDeleteClick = { user -> confirmDeleteUser(user) }
         )
         viewBinding.rvUsers.apply {
             layoutManager = LinearLayoutManager(this@MainActivity)
             adapter = usersAdapter
         }
 
-        viewBinding.btnStartService.setOnClickListener {
-            toggleServer()
-        }
-
+        viewBinding.btnStartService.setOnClickListener { toggleServer() }
         viewBinding.btnRefresh.setOnClickListener {
-            updateUiFromService()
+            smbService?.updateIpAddress()
+            renderStatus()
         }
-
-        viewBinding.fabAddShare.setOnClickListener {
-            showAddShareDialog()
-        }
-
-        viewBinding.fabAddUser.setOnClickListener {
-            showAddUserDialog()
-        }
+        viewBinding.fabAddShare.setOnClickListener { showShareDialog(null) }
+        viewBinding.fabAddUser.setOnClickListener { showUserDialog(null) }
     }
 
     private fun setupObservers() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
-                    SmbForegroundService.isRunning.collect { isRunning ->
-                        updateServerStatus(isRunning)
-                    }
+                    SmbForegroundService.isRunning.collect { renderStatus() }
                 }
-
                 launch {
-                    SmbForegroundService.serverIp.collect { ip ->
-                        updateIpAddress(ip)
-                    }
+                    SmbForegroundService.connectedClients.collect { renderStatus() }
                 }
-
                 launch {
-                    SmbForegroundService.connectedClients.collect { count ->
-                        updateClientCount(count)
+                    SmbForegroundService.serverIp.collect { renderStatus() }
+                }
+                launch {
+                    SmbForegroundService.lastError.collect { error ->
+                        if (error != null) showSnackbar(error)
+                        renderStatus()
                     }
                 }
-
                 launch {
                     configManager.shares.collect { shares ->
                         sharesAdapter.submitList(shares)
+                        viewBinding.tvSharesEmpty.visibility =
+                            if (shares.isEmpty()) android.view.View.VISIBLE else android.view.View.GONE
                     }
                 }
-
                 launch {
                     configManager.users.collect { users ->
                         usersAdapter.submitList(users)
+                        viewBinding.tvUsersEmpty.visibility =
+                            if (users.isEmpty()) android.view.View.VISIBLE else android.view.View.GONE
+                    }
+                }
+                launch {
+                    networkManager.networkState.collect {
+                        smbService?.updateIpAddress()
+                        renderStatus()
                     }
                 }
             }
         }
-    }
-
-    private fun checkPermissions() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            if (!Environment.isExternalStorageManager()) {
-                val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
-                intent.data = Uri.parse("package:$packageName")
-                manageStorageLauncher.launch(intent)
-            }
-        } else {
-            val permissions = arrayOf(
-                Manifest.permission.READ_EXTERNAL_STORAGE,
-                Manifest.permission.WRITE_EXTERNAL_STORAGE
-            )
-            storagePermissionLauncher.launch(permissions)
-        }
-    }
-
-    private fun toggleServer() {
-        if (SmbForegroundService.isRunning.value) {
-            stopServer()
-        } else {
-            startServer()
-        }
-    }
-
-    private fun startServer() {
-        val config = configManager.serverConfig.value
-        val shares = configManager.shares.value
-        val users = configManager.users.value
-
-        if (shares.isEmpty()) {
-            showSnackbar("请先添加共享目录")
-            return
-        }
-
-        val intent = Intent(this, SmbForegroundService::class.java).apply {
-            action = SmbForegroundService.ACTION_START
-            putExtra(SmbForegroundService.EXTRA_PORT, config.port)
-            putExtra(SmbForegroundService.EXTRA_SERVER_NAME, config.serverName)
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(intent)
-        } else {
-            startService(intent)
-        }
-
-        bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
-        showSnackbar("服务器启动中...")
-    }
-
-    private fun stopServer() {
-        val intent = Intent(this, SmbForegroundService::class.java).apply {
-            action = SmbForegroundService.ACTION_STOP
-        }
-        startService(intent)
-        
-        if (isBound) {
-            unbindService(serviceConnection)
-            isBound = false
-        }
-        
-        showSnackbar("服务器已停止")
-    }
-
-    private fun updateUiFromService() {
-        smbService?.let { service ->
-            val info = service.getServerInfo()
-            updateServerStatus(info.isRunning)
-        }
-    }
-
-    private fun updateServerStatus(isRunning: Boolean) {
-        viewBinding.btnStartService.text = if (isRunning) "停止服务器" else "启动服务器"
-        
-        val statusText = if (isRunning) {
-            val ip = SmbForegroundService.serverIp.value
-            val port = configManager.serverConfig.value.port
-            if (ip != null) {
-                "运行中\nsmb://$ip:$port"
-            } else {
-                "运行中"
-            }
-        } else {
-            "服务器已停止"
-        }
-        viewBinding.tvServerStatus.text = statusText
-    }
-
-    private fun updateIpAddress(ip: String?) {
-        if (SmbForegroundService.isRunning.value) {
-            val port = configManager.serverConfig.value.port
-            viewBinding.tvServerStatus.text = if (ip != null) {
-                "运行中\nsmb://$ip:$port"
-            } else {
-                "运行中"
-            }
-        }
-    }
-
-    private fun updateClientCount(count: Int) {
-        if (SmbForegroundService.isRunning.value) {
-            viewBinding.tvServerStatus.append("\n已连接: $count 个客户端")
-        }
-    }
-
-    private fun showAddShareDialog() {
-        val dialogBinding = DialogAddShareBinding.inflate(layoutInflater)
-        
-        AlertDialog.Builder(this)
-            .setTitle("添加共享目录")
-            .setView(dialogBinding.root)
-            .setPositiveButton("添加") { _, _ ->
-                val shareName = dialogBinding.etShareName.text.toString()
-                val path = dialogBinding.etPath.text.toString()
-                val isReadOnly = dialogBinding.cbReadOnly.isChecked
-                
-                if (shareName.isNotBlank() && path.isNotBlank()) {
-                    val share = ShareConfig(shareName, path, isReadOnly)
-                    configManager.addShare(share)
-                    
-                    if (isBound) {
-                        smbService?.addShare(share)
-                    }
-                    
-                    showSnackbar("已添加共享: $shareName")
-                }
-            }
-            .setNegativeButton("取消", null)
-            .setNeutralButton("选择目录") { _, _ ->
-                directoryPickerLauncher.launch(null)
-            }
-            .create()
-            .show()
-    }
-
-    private fun showEditShareDialog(share: ShareConfig) {
-        val dialogBinding = DialogAddShareBinding.inflate(layoutInflater)
-        dialogBinding.etShareName.setText(share.shareName)
-        dialogBinding.etPath.setText(share.path)
-        dialogBinding.cbReadOnly.isChecked = share.isReadOnly
-        
-        AlertDialog.Builder(this)
-            .setTitle("编辑共享目录")
-            .setView(dialogBinding.root)
-            .setPositiveButton("保存") { _, _ ->
-                val updatedShare = share.copy(
-                    shareName = dialogBinding.etShareName.text.toString(),
-                    path = dialogBinding.etPath.text.toString(),
-                    isReadOnly = dialogBinding.cbReadOnly.isChecked
-                )
-                configManager.updateShare(share.shareName, updatedShare)
-                showSnackbar("已更新共享: ${updatedShare.shareName}")
-            }
-            .setNegativeButton("取消", null)
-            .create()
-            .show()
-    }
-
-    private fun deleteShare(share: ShareConfig) {
-        AlertDialog.Builder(this)
-            .setTitle("删除共享")
-            .setMessage("确定要删除共享 \"${share.shareName}\" 吗？")
-            .setPositiveButton("删除") { _, _ ->
-                configManager.removeShare(share.shareName)
-                if (isBound) {
-                    smbService?.removeShare(share.shareName)
-                }
-                showSnackbar("已删除共享: ${share.shareName}")
-            }
-            .setNegativeButton("取消", null)
-            .create()
-            .show()
-    }
-
-    private fun addShareFromUri(uri: Uri) {
-        val docFile = android.documentfile.provider.DocumentFile.fromTreeUri(this, uri)
-        val name = docFile?.name ?: "Share"
-        
-        val share = ShareConfig(
-            shareName = name,
-            path = uri.toString(),
-            isReadOnly = false
-        )
-        
-        configManager.addShare(share)
-        showSnackbar("已添加共享: $name")
-    }
-
-    private fun showAddUserDialog() {
-        val dialogBinding = DialogAddUserBinding.inflate(layoutInflater)
-        
-        val permissions = PermissionLevel.values()
-        val permissionNames = permissions.map { 
-            when (it) {
-                PermissionLevel.READ_ONLY -> "只读"
-                PermissionLevel.READ_WRITE -> "读写"
-                PermissionLevel.FULL_CONTROL -> "完全控制"
-            }
-        }
-        
-        dialogBinding.spinnerPermission.adapter = ArrayAdapter(
-            this, android.R.layout.simple_spinner_dropdown_item, permissionNames
-        )
-        
-        AlertDialog.Builder(this)
-            .setTitle("添加用户")
-            .setView(dialogBinding.root)
-            .setPositiveButton("添加") { _, _ ->
-                val username = dialogBinding.etUsername.text.toString()
-                val password = dialogBinding.etPassword.text.toString()
-                val permissionIndex = dialogBinding.spinnerPermission.selectedItemPosition
-                
-                if (username.isNotBlank() && password.isNotBlank()) {
-                    val user = UserConfig(username, password, permissions[permissionIndex])
-                    configManager.addUser(user)
-                    
-                    if (isBound) {
-                        smbService?.addUser(user)
-                    }
-                    
-                    showSnackbar("已添加用户: $username")
-                }
-            }
-            .setNegativeButton("取消", null)
-            .create()
-            .show()
-    }
-
-    private fun showEditUserDialog(user: UserConfig) {
-        val dialogBinding = DialogAddUserBinding.inflate(layoutInflater)
-        dialogBinding.etUsername.setText(user.username)
-        dialogBinding.etPassword.setText(user.password)
-        
-        val permissions = PermissionLevel.values()
-        val permissionNames = permissions.map { 
-            when (it) {
-                PermissionLevel.READ_ONLY -> "只读"
-                PermissionLevel.READ_WRITE -> "读写"
-                PermissionLevel.FULL_CONTROL -> "完全控制"
-            }
-        }
-        
-        dialogBinding.spinnerPermission.adapter = ArrayAdapter(
-            this, android.R.layout.simple_spinner_dropdown_item, permissionNames
-        )
-        dialogBinding.spinnerPermission.setSelection(permissions.indexOf(user.permissionLevel))
-        
-        AlertDialog.Builder(this)
-            .setTitle("编辑用户")
-            .setView(dialogBinding.root)
-            .setPositiveButton("保存") { _, _ ->
-                val updatedUser = user.copy(
-                    password = dialogBinding.etPassword.text.toString(),
-                    permissionLevel = permissions[dialogBinding.spinnerPermission.selectedItemPosition]
-                )
-                configManager.addUser(updatedUser)
-                showSnackbar("已更新用户: ${user.username}")
-            }
-            .setNegativeButton("取消", null)
-            .create()
-            .show()
-    }
-
-    private fun deleteUser(user: UserConfig) {
-        AlertDialog.Builder(this)
-            .setTitle("删除用户")
-            .setMessage("确定要删除用户 \"${user.username}\" 吗？")
-            .setPositiveButton("删除") { _, _ ->
-                configManager.removeUser(user.username)
-                if (isBound) {
-                    smbService?.removeUser(user.username)
-                }
-                showSnackbar("已删除用户: ${user.username}")
-            }
-            .setNegativeButton("取消", null)
-            .create()
-            .show()
-    }
-
-    private fun showSnackbar(message: String) {
-        Snackbar.make(viewBinding.root, message, Snackbar.LENGTH_SHORT).show()
     }
 
     override fun onStart() {
         super.onStart()
         networkManager.startMonitoring()
-        
-        if (SmbForegroundService.isRunning.value) {
-            val intent = Intent(this, SmbForegroundService::class.java)
-            bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
-        }
+        if (SmbForegroundService.isRunning.value) bindService()
     }
 
     override fun onStop() {
         super.onStop()
         networkManager.stopMonitoring()
-        
         if (isBound) {
             unbindService(serviceConnection)
             isBound = false
         }
     }
-}
 
-class SharesAdapter(
-    private val onEditClick: (ShareConfig) -> Unit,
-    private val onDeleteClick: (ShareConfig) -> Unit
-) : RecyclerView.Adapter<SharesAdapter.ViewHolder>() {
+    // ------------------------------------------------------------------ 菜单 / 设置
 
-    private var items = listOf<ShareConfig>()
-
-    class ViewHolder(val binding: ItemShareBinding) : RecyclerView.ViewHolder(binding.root)
-
-    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ViewHolder {
-        val binding = ItemShareBinding.inflate(LayoutInflater.from(parent.context), parent, false)
-        return ViewHolder(binding)
+    override fun onCreateOptionsMenu(menu: Menu): Boolean {
+        menuInflater.inflate(R.menu.menu_main, menu)
+        return true
     }
 
-    override fun onBindViewHolder(holder: ViewHolder, position: Int) {
-        val item = items[position]
-        with(holder.binding) {
-            tvShareName.text = item.shareName
-            tvPath.text = item.path
-            tvPermission.text = if (item.isReadOnly) "只读" else "读写"
-            
-            btnEdit.setOnClickListener { onEditClick(item) }
-            btnDelete.setOnClickListener { onDeleteClick(item) }
-        }
-    }
-
-    override fun getItemCount() = items.size
-
-    fun submitList(list: List<ShareConfig>) {
-        items = list
-        notifyDataSetChanged()
-    }
-}
-
-class UsersAdapter(
-    private val onEditClick: (UserConfig) -> Unit,
-    private val onDeleteClick: (UserConfig) -> Unit
-) : RecyclerView.Adapter<UsersAdapter.ViewHolder>() {
-
-    private var items = listOf<UserConfig>()
-
-    class ViewHolder(view: View) : RecyclerView.ViewHolder(view) {
-        val tvUsername: TextView = view.findViewById(android.R.id.text1)
-        val tvPermission: TextView = view.findViewById(android.R.id.text2)
-    }
-
-    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ViewHolder {
-        val view = LayoutInflater.from(parent.context)
-            .inflate(android.R.layout.simple_list_item_2, parent, false)
-        return ViewHolder(view)
-    }
-
-    override fun onBindViewHolder(holder: ViewHolder, position: Int) {
-        val item = items[position]
-        holder.tvUsername.text = item.username
-        holder.tvPermission.text = when (item.permissionLevel) {
-            PermissionLevel.READ_ONLY -> "只读"
-            PermissionLevel.READ_WRITE -> "读写"
-            PermissionLevel.FULL_CONTROL -> "完全控制"
-        }
-        
-        holder.itemView.setOnClickListener { onEditClick(item) }
-        holder.itemView.setOnLongClickListener { 
-            onDeleteClick(item)
+    override fun onOptionsItemSelected(item: MenuItem): Boolean = when (item.itemId) {
+        R.id.action_settings -> {
+            showSettingsDialog()
             true
         }
+        else -> super.onOptionsItemSelected(item)
     }
 
-    override fun getItemCount() = items.size
+    private fun showSettingsDialog() {
+        val current = configManager.serverConfig.value
+        val binding = DialogSettingsBinding.inflate(layoutInflater)
+        binding.etPort.setText(current.port.toString())
+        binding.etServerName.setText(current.serverName)
+        binding.etWorkgroup.setText(current.workgroup)
+        binding.etMaxConnections.setText(current.maxConnections.toString())
+        binding.swAllowAnonymous.isChecked = current.allowAnonymous
+        binding.swAutoStart.isChecked = configManager.isAutoStartEnabled()
 
-    fun submitList(list: List<UserConfig>) {
-        items = list
-        notifyDataSetChanged()
+        AlertDialog.Builder(this)
+            .setTitle("设置")
+            .setView(binding.root)
+            .setPositiveButton("保存") { _, _ ->
+                val port = binding.etPort.text?.toString()?.toIntOrNull()
+                val maxConnections = binding.etMaxConnections.text?.toString()?.toIntOrNull()
+                if (port == null || port !in 1024..65535) {
+                    showSnackbar("端口需在 1024-65535 之间")
+                    return@setPositiveButton
+                }
+                if (maxConnections == null || maxConnections < 1) {
+                    showSnackbar("最大连接数必须大于 0")
+                    return@setPositiveButton
+                }
+                configManager.saveServerConfig(
+                    current.copy(
+                        port = port,
+                        serverName = binding.etServerName.text?.toString()?.ifBlank { current.serverName }
+                            ?: current.serverName,
+                        workgroup = binding.etWorkgroup.text?.toString()?.ifBlank { current.workgroup }
+                            ?: current.workgroup,
+                        maxConnections = maxConnections,
+                        allowAnonymous = binding.swAllowAnonymous.isChecked
+                    )
+                )
+                configManager.setAutoStart(binding.swAutoStart.isChecked)
+                renderStatus()
+                showSnackbar("设置已保存，重启服务后生效")
+            }
+            .setNegativeButton("取消", null)
+            .create()
+            .show()
+    }
+
+    // ------------------------------------------------------------------ 权限
+
+    private fun requestRuntimePermissions() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        // 存储权限改为「需要时才请求」：一进 App 就跳系统设置页会打断用户。
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            storagePermissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.READ_EXTERNAL_STORAGE,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE
+                )
+            )
+        }
+    }
+
+    /** 共享根目录是否真的可读；不可读时引导用户开启「所有文件访问」。 */
+    private fun ensureStorageAccess(): Boolean {
+        val unreadable = configManager.shares.value
+            .filter { it.isEnabled }
+            .firstOrNull { share ->
+                val root = java.io.File(share.path.removePrefix("file://"))
+                !root.exists() || !root.canRead()
+            }
+        if (unreadable == null) return true
+
+        val needAllFiles = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            !Environment.isExternalStorageManager()
+        AlertDialog.Builder(this)
+            .setTitle("无法读取共享目录")
+            .setMessage(
+                "共享「${unreadable.shareName}」（${unreadable.path}）当前不可读。" +
+                    if (needAllFiles) "请在设置中为本应用开启「所有文件访问权限」。" else "请检查路径是否存在。"
+            )
+            .setPositiveButton(if (needAllFiles) "去设置" else "知道了") { _, _ ->
+                if (!needAllFiles) return@setPositiveButton
+                val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
+                intent.data = Uri.parse("package:$packageName")
+                runCatching { manageStorageLauncher.launch(intent) }
+                    .onFailure { showSnackbar("无法打开设置页，请手动授予权限") }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+        return false
+    }
+
+    // ------------------------------------------------------------------ 服务控制
+
+    private fun toggleServer() {
+        if (SmbForegroundService.isRunning.value) stopServer() else startServer()
+    }
+
+    private fun startServer() {
+        if (configManager.shares.value.none { it.isEnabled }) {
+            showSnackbar("请先添加并启用至少一个共享目录")
+            return
+        }
+        if (!ensureStorageAccess()) return
+
+        val intent = Intent(this, SmbForegroundService::class.java).apply {
+            action = SmbForegroundService.ACTION_START
+        }
+        ContextCompat.startForegroundService(this, intent)
+        bindService()
+        showSnackbar("服务器启动中...")
+    }
+
+    private fun stopServer() {
+        val service = smbService
+        if (isBound && service != null) {
+            service.shutdown()
+            unbindService(serviceConnection)
+            isBound = false
+        } else {
+            val intent = Intent(this, SmbForegroundService::class.java).apply {
+                action = SmbForegroundService.ACTION_STOP
+            }
+            runCatching { startService(intent) }
+        }
+        showSnackbar("服务器已停止")
+    }
+
+    private fun bindService() {
+        if (isBound) return
+        bindService(Intent(this, SmbForegroundService::class.java), serviceConnection, Context.BIND_AUTO_CREATE)
+    }
+
+    private fun renderStatus() {
+        val running = SmbForegroundService.isRunning.value
+        viewBinding.btnStartService.text = if (running) "停止服务器" else "启动服务器"
+
+        viewBinding.tvServerStatus.text = if (!running) {
+            SmbForegroundService.lastError.value?.let { "已停止\n原因：$it" } ?: "服务器已停止"
+        } else {
+            val port = configManager.serverConfig.value.port
+            val ip = SmbForegroundService.serverIp.value
+            val address = if (ip != null) "smb://$ip:$port" else "smb://<未获取到地址>:$port"
+            "运行中\n$address\n客户端：${SmbForegroundService.connectedClients.value} 个\n共享：${configManager.shares.value.count { it.isEnabled }} 个"
+        }
+    }
+
+    // ------------------------------------------------------------------ 共享
+
+    private fun showShareDialog(original: ShareConfig?) {
+        val binding = DialogAddShareBinding.inflate(layoutInflater)
+        original?.let {
+            binding.etShareName.setText(it.shareName)
+            binding.etPath.setText(it.path)
+            binding.cbReadOnly.isChecked = it.isReadOnly
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(if (original == null) "添加共享目录" else "编辑共享目录")
+            .setView(binding.root)
+            .setPositiveButton("保存", null)
+            .setNegativeButton("取消", null)
+            .setNeutralButton("选择目录", null)
+            .create()
+
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                saveShare(binding, original, dialog)
+            }
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                directoryPickerLauncher.launch(null)
+            }
+        }
+        dialog.show()
+    }
+
+    private fun saveShare(binding: DialogAddShareBinding, original: ShareConfig?, dialog: AlertDialog) {
+        val shareName = binding.etShareName.text?.toString()?.trim().orEmpty()
+        val path = binding.etPath.text?.toString()?.trim().orEmpty()
+
+        when {
+            shareName.isBlank() -> return showSnackbar("请填写共享名")
+            path.isBlank() -> return showSnackbar("请填写目录路径")
+            !StorageUtils.isLocalPath(path) -> return showSnackbar("请填写本地绝对路径（以 / 开头）")
+        }
+
+        val share = ShareConfig(
+            shareName = shareName,
+            path = path.removePrefix("file://"),
+            isReadOnly = binding.cbReadOnly.isChecked,
+            isEnabled = original?.isEnabled ?: true
+        )
+
+        if (original == null) {
+            if (!configManager.addShare(share)) return showSnackbar("共享名已存在")
+        } else {
+            configManager.updateShare(original.shareName, share)
+        }
+
+        applySharesToService()
+        dialog.dismiss()
+        showSnackbar("已保存共享：$shareName")
+    }
+
+    private fun confirmDeleteShare(share: ShareConfig) {
+        AlertDialog.Builder(this)
+            .setTitle("删除共享")
+            .setMessage("确定要删除共享「${share.shareName}」吗？")
+            .setPositiveButton("删除") { _, _ ->
+                configManager.removeShare(share.shareName)
+                applySharesToService()
+                showSnackbar("已删除共享：${share.shareName}")
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun addShareFromUri(uri: Uri) {
+        val path = StorageUtils.resolveTreeUri(this, uri)
+        if (path == null) {
+            showSnackbar("无法将所选目录转换为本地路径，请手动填写")
+            return
+        }
+        val name = path.substringAfterLast('/').ifBlank { "Share" }
+        val share = ShareConfig(shareName = name, path = path)
+        if (!configManager.addShare(share)) {
+            showSnackbar("已存在同名共享：$name")
+            return
+        }
+        applySharesToService()
+        showSnackbar("已添加共享：$name")
+    }
+
+    private fun applySharesToService() {
+        if (isBound) smbService?.applyShares(configManager.shares.value)
+    }
+
+    // ------------------------------------------------------------------ 用户
+
+    private fun showUserDialog(original: UserConfig?) {
+        val binding = DialogAddUserBinding.inflate(layoutInflater)
+        binding.spinnerPermission.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            permissionLevels.map { UsersAdapter.permissionLabel(it) }
+        )
+        original?.let {
+            binding.etUsername.setText(it.username)
+            binding.etUsername.isEnabled = false
+            binding.etPassword.hint = "留空则不修改"
+            binding.spinnerPermission.setSelection(permissionLevels.indexOf(it.permissionLevel))
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(if (original == null) "添加用户" else "编辑用户")
+            .setView(binding.root)
+            .setPositiveButton("保存", null)
+            .setNegativeButton("取消", null)
+            .create()
+
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                saveUser(binding, original, dialog)
+            }
+        }
+        dialog.show()
+    }
+
+    private fun saveUser(binding: DialogAddUserBinding, original: UserConfig?, dialog: AlertDialog) {
+        val username = binding.etUsername.text?.toString()?.trim().orEmpty()
+        val password = binding.etPassword.text?.toString().orEmpty()
+        val level = permissionLevels.getOrElse(binding.spinnerPermission.selectedItemPosition) {
+            PermissionLevel.READ_WRITE
+        }
+
+        if (username.isBlank()) return showSnackbar("请填写用户名")
+
+        val passwordHash = when {
+            password.isNotEmpty() -> PasswordHasher.hash(password)
+            original != null -> original.passwordHash
+            else -> return showSnackbar("请填写口令")
+        }
+
+        configManager.upsertUser(UserConfig(username, passwordHash, level))
+        if (isBound) smbService?.applyUsers(configManager.users.value)
+        dialog.dismiss()
+        showSnackbar("已保存用户：$username")
+    }
+
+    private fun confirmDeleteUser(user: UserConfig) {
+        AlertDialog.Builder(this)
+            .setTitle("删除用户")
+            .setMessage("确定要删除用户「${user.username}」吗？")
+            .setPositiveButton("删除") { _, _ ->
+                configManager.removeUser(user.username)
+                if (isBound) smbService?.applyUsers(configManager.users.value)
+                showSnackbar("已删除用户：${user.username}")
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun showSnackbar(message: String) {
+        Snackbar.make(viewBinding.root, message, Snackbar.LENGTH_SHORT).show()
     }
 }

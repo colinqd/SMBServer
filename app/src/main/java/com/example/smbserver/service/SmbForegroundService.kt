@@ -8,56 +8,66 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
-import android.text.format.Formatter
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.example.smbserver.MainActivity
 import com.example.smbserver.R
+import com.example.smbserver.manager.ConfigManager
+import com.example.smbserver.manager.NetworkManager
 import com.example.smbserver.model.ServerConfig
 import com.example.smbserver.model.ShareConfig
 import com.example.smbserver.model.UserConfig
 import com.example.smbserver.smb.SmbServerManager
-import kotlinx.coroutines.*
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
+/**
+ * SMB 服务的前台服务容器。
+ *
+ * 职责：只做「生命周期 + 通知 + 状态暴露」；
+ * 配置一律从 [ConfigManager] 读取，不再用 Intent Extra 传列表。
+ */
 class SmbForegroundService : Service() {
 
-    private val TAG = "SmbForegroundService"
-    
+    private val tag = "SmbForegroundService"
+
     companion object {
         const val CHANNEL_ID = "smb_server_channel"
         const val NOTIFICATION_ID = 1001
-        
+
         const val ACTION_START = "com.example.smbserver.action.START"
         const val ACTION_STOP = "com.example.smbserver.action.STOP"
-        const val ACTION_UPDATE_CONFIG = "com.example.smbserver.action.UPDATE_CONFIG"
-        
-        const val EXTRA_PORT = "extra_port"
-        const val EXTRA_SERVER_NAME = "extra_server_name"
-        const val EXTRA_SHARES = "extra_shares"
-        const val EXTRA_USERS = "extra_users"
-        
+
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning
-        
+
         private val _connectedClients = MutableStateFlow(0)
         val connectedClients: StateFlow<Int> = _connectedClients
-        
+
         private val _serverIp = MutableStateFlow<String?>(null)
         val serverIp: StateFlow<String?> = _serverIp
+
+        private val _lastError = MutableStateFlow<String?>(null)
+        val lastError: StateFlow<String?> = _lastError
     }
 
     private val binder = LocalBinder()
+    private lateinit var configManager: ConfigManager
     private lateinit var smbServerManager: SmbServerManager
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
-    
+
     private var notificationManager: NotificationManager? = null
+    private var startRequested = false
 
     inner class LocalBinder : Binder() {
         fun getService(): SmbForegroundService = this@SmbForegroundService
@@ -67,120 +77,123 @@ class SmbForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        Log.i(TAG, "Service onCreate")
-        
+        Log.i(tag, "onCreate")
+        configManager = ConfigManager.getInstance(this)
         smbServerManager = SmbServerManager(applicationContext)
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        
         createNotificationChannel()
         setupServerCallbacks()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        Log.i(TAG, "Service onStartCommand: ${intent?.action}")
-        
+        Log.i(tag, "onStartCommand: ${intent?.action}")
         when (intent?.action) {
-            ACTION_START -> {
-                val port = intent.getIntExtra(EXTRA_PORT, 4450)
-                val serverName = intent.getStringExtra(EXTRA_SERVER_NAME) ?: "ANDROID-SMB"
-                startServer(port, serverName)
-            }
+            ACTION_START -> startServer()
             ACTION_STOP -> {
                 stopServer()
                 stopSelf()
             }
-            ACTION_UPDATE_CONFIG -> {
-                updateConfiguration(intent)
-            }
+            else -> Unit
         }
-        
         return START_STICKY
     }
 
     private fun setupServerCallbacks() {
-        smbServerManager.onServerStateChanged = { isRunning ->
-            _isRunning.value = isRunning
-            updateNotification()
-        }
-        
-        smbServerManager.onClientConnected = { clientId ->
+        smbServerManager.onServerStateChanged = { running ->
+            _isRunning.value = running
             _connectedClients.value = smbServerManager.getConnectedClientCount()
-            updateNotification()
+            refreshNotification()
         }
-        
-        smbServerManager.onClientDisconnected = { clientId ->
-            _connectedClients.value = smbServerManager.getConnectedClientCount()
-            updateNotification()
-        }
-        
-        smbServerManager.onError = { error ->
-            Log.e(TAG, "Server error: $error")
+        smbServerManager.onClientConnected = { refreshNotification() }
+        smbServerManager.onClientDisconnected = { refreshNotification() }
+        smbServerManager.onError = { message ->
+            Log.e(tag, "服务错误: $message")
+            _lastError.value = message
+            refreshNotification()
         }
     }
 
-    private fun startServer(port: Int, serverName: String) {
-        val ipAddress = getLocalIpAddress()
-        _serverIp.value = ipAddress
-        
-        val config = ServerConfig(
-            port = port,
-            serverName = serverName
-        )
-        smbServerManager.configure(config)
-        
+    fun startServer() {
+        if (startRequested) {
+            Log.w(tag, "已收到启动请求，忽略重复调用")
+            return
+        }
+        startRequested = true
+
+        // 前台通知必须尽快发出（系统限制 5s），先起通知再启动引擎
         startForegroundWithNotification()
-        
-        scope.launch(Dispatchers.IO) {
-            val success = smbServerManager.start()
+
+        val config = configManager.serverConfig.value
+        val shares = configManager.shares.value
+        val users = configManager.users.value
+
+        if (shares.none { it.isEnabled }) {
+            _lastError.value = "没有启用中的共享目录"
+            refreshNotification()
+            stopSelf()
+            return
+        }
+
+        _serverIp.value = NetworkManager.getLocalIpv4(this)
+        smbServerManager.configure(config, shares, users)
+
+        scope.launch {
+            val success = withContext(Dispatchers.IO) { smbServerManager.start() }
             if (!success) {
-                withContext(Dispatchers.Main) {
-                    stopSelf()
-                }
+                _isRunning.value = false
+                refreshNotification()
+                stopSelf()
             }
         }
     }
 
-    private fun stopServer() {
+    fun stopServer() {
+        startRequested = false
         smbServerManager.stop()
         _isRunning.value = false
         _connectedClients.value = 0
+        _serverIp.value = null
+        stopForegroundCompat()
     }
 
-    private fun updateConfiguration(intent: Intent) {
-        val port = intent.getIntExtra(EXTRA_PORT, 4450)
-        val serverName = intent.getStringExtra(EXTRA_SERVER_NAME) ?: "ANDROID-SMB"
-        
+    /** 停止服务并退出前台。 */
+    fun shutdown() {
+        stopServer()
+        stopSelf()
+    }
+
+    fun applyShares(shares: List<ShareConfig>) = smbServerManager.updateShares(shares)
+
+    fun applyUsers(users: List<UserConfig>) = smbServerManager.updateUsers(users)
+
+    fun getServerInfo(): SmbServerManager.ServerInfo = smbServerManager.getServerInfo()
+
+    fun getConnectedClients() = smbServerManager.getConnectedClients()
+
+    fun updateIpAddress() {
         if (smbServerManager.isRunning()) {
-            stopServer()
-            startServer(port, serverName)
+            _serverIp.value = NetworkManager.getLocalIpv4(this)
+            refreshNotification()
         }
     }
 
-    private fun getLocalIpAddress(): String? {
-        val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        val ipAddress = wifiManager.connectionInfo.ipAddress
-        return if (ipAddress != 0) {
-            Formatter.formatIpAddress(ipAddress)
-        } else null
-    }
+    // ------------------------------------------------------------------ 通知
 
     private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "SMB Server",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "SMB Server running status"
-                setShowBadge(false)
-            }
-            notificationManager?.createNotificationChannel(channel)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "SMB 服务",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "SMB 服务器运行状态"
+            setShowBadge(false)
         }
+        notificationManager?.createNotificationChannel(channel)
     }
 
     private fun startForegroundWithNotification() {
-        val notification = createNotification()
-        
+        val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceCompat.startForeground(
                 this,
@@ -193,83 +206,60 @@ class SmbForegroundService : Service() {
         }
     }
 
-    private fun createNotification(): Notification {
-        val intent = Intent(this, MainActivity::class.java).apply {
+    private fun stopForegroundCompat() {
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+    }
+
+    private fun refreshNotification() {
+        notificationManager?.notify(NOTIFICATION_ID, buildNotification())
+    }
+
+    private fun buildNotification(): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
-        
-        val pendingIntent = PendingIntent.getActivity(
-            this, 0, intent,
+        val contentIntent = PendingIntent.getActivity(
+            this, 0, openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        
-        val stopIntent = Intent(this, SmbForegroundService::class.java).apply {
-            action = ACTION_STOP
-        }
+        val stopIntent = Intent(this, SmbForegroundService::class.java).apply { action = ACTION_STOP }
         val stopPendingIntent = PendingIntent.getService(
             this, 1, stopIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        
-        val statusText = if (smbServerManager.isRunning()) {
-            val clients = smbServerManager.getConnectedClientCount()
-            "运行中 · $clients 个连接"
-        } else {
-            "已停止"
+
+        val running = smbServerManager.isRunning()
+        val clients = smbServerManager.getConnectedClientCount()
+        val ip = _serverIp.value
+        val error = _lastError.value
+
+        val title = when {
+            running -> "SMB 服务运行中"
+            error != null -> "SMB 服务启动失败"
+            else -> "SMB 服务已停止"
         }
-        
-        val ipAddress = _serverIp.value
-        val contentText = if (ipAddress != null && smbServerManager.isRunning()) {
-            "smb://$ipAddress:${smbServerManager.getServerInfo().port}"
-        } else {
-            statusText
+        val content = when {
+            running && ip != null -> "smb://$ip:${configManager.serverConfig.value.port} · $clients 个连接"
+            running -> "运行中 · $clients 个连接"
+            error != null -> error
+            else -> "点击打开应用"
         }
-        
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("SMB Server")
-            .setContentText(contentText)
-            .setSubText(statusText)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentIntent(pendingIntent)
+            .setContentTitle(title)
+            .setContentText(content)
+            .setSmallIcon(android.R.drawable.stat_sys_upload)
+            .setContentIntent(contentIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "停止", stopPendingIntent)
-            .setOngoing(true)
+            .setOngoing(running)
             .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setOnlyAlertOnce(true)
             .build()
     }
 
-    private fun updateNotification() {
-        if (smbServerManager.isRunning()) {
-            notificationManager?.notify(NOTIFICATION_ID, createNotification())
-        }
-    }
-
-    fun addShare(shareConfig: ShareConfig): Boolean {
-        return smbServerManager.addShare(shareConfig)
-    }
-
-    fun removeShare(shareName: String): Boolean {
-        return smbServerManager.removeShare(shareName)
-    }
-
-    fun addUser(userConfig: UserConfig) {
-        smbServerManager.addUser(userConfig)
-    }
-
-    fun removeUser(username: String) {
-        smbServerManager.removeUser(username)
-    }
-
-    fun getServerInfo() = smbServerManager.getServerInfo()
-
-    fun getConnectedClients() = smbServerManager.getConnectedClients()
-
-    fun getShares() = smbServerManager.getShares()
-
-    fun getUsers() = smbServerManager.getUsers()
-
     override fun onDestroy() {
-        Log.i(TAG, "Service onDestroy")
-        stopServer()
+        Log.i(tag, "onDestroy")
+        smbServerManager.stop()
         scope.cancel()
         super.onDestroy()
     }

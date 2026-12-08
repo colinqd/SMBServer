@@ -1,36 +1,50 @@
 package com.example.smbserver.smb
 
-import android.content.Context
 import android.util.Log
 import com.example.smbserver.model.ServerConfig
 import com.example.smbserver.model.ShareConfig
 import com.example.smbserver.model.UserConfig
-import kotlinx.coroutines.*
 import java.io.IOException
-import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
-class SmbServerManager(private val context: Context) {
+/**
+ * SMB 服务引擎：负责套接字生命周期、连接准入与连接内循环。
+ *
+ * 设计要点：
+ * - 一个 accept 线程 + 一个带并发上限的客户端线程池，不用 Dispatchers.IO 承载阻塞 IO。
+ * - 配置以快照 + provider 方式注入，运行中修改共享/用户无需重建引擎。
+ * - stop() 幂等，会关闭所有套接字与文件句柄，可反复启停。
+ */
+class SmbServerManager(
+    @Suppress("unused") private val context: android.content.Context
+) {
 
-    private val TAG = "SmbServerManager"
-    
-    private var serverConfig = ServerConfig()
-    private var shareConfigs = mutableListOf<ShareConfig>()
-    private var userConfigs = mutableMapOf<String, UserConfig>()
-    
-    private var authenticator: AndroidAuthenticator? = null
+    private val tag = "SmbServerManager"
+
+    @Volatile private var serverConfig = ServerConfig()
+    @Volatile private var shareConfigs: List<ShareConfig> = emptyList()
+    @Volatile private var userConfigs: Map<String, UserConfig> = emptyMap()
+
     private val shareProviders = ConcurrentHashMap<String, AndroidFileAdapter>()
-    
+    private val clientHandlers = ConcurrentHashMap<String, ClientHandler>()
+    private val running = AtomicBoolean(false)
+
     private var serverSocket: ServerSocket? = null
-    private val isRunning = AtomicBoolean(false)
-    private var serverJob: Job? = null
-    
-    private val clientHandlers = mutableListOf<ClientHandler>()
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private var acceptThread: Thread? = null
+    private var clientExecutor: ExecutorService? = null
+
+    private val authenticator = AndroidAuthenticator(
+        usersProvider = { userConfigs },
+        sharesProvider = { shareConfigs.associateBy { it.shareName } },
+        allowAnonymousProvider = { serverConfig.allowAnonymous }
+    )
 
     var onServerStateChanged: ((Boolean) -> Unit)? = null
     var onError: ((String) -> Unit)? = null
@@ -43,241 +57,225 @@ class SmbServerManager(private val context: Context) {
         val connectedAt: Long = System.currentTimeMillis()
     )
 
-    fun configure(config: ServerConfig) {
-        serverConfig = config
-    }
-
-    fun addShare(shareConfig: ShareConfig): Boolean {
-        if (shareConfigs.any { it.shareName.equals(shareConfig.shareName, ignoreCase = true) }) {
-            return false
-        }
-        shareConfigs.add(shareConfig)
-        return true
-    }
-
-    fun removeShare(shareName: String): Boolean {
-        val removed = shareConfigs.removeAll { it.shareName.equals(shareName, ignoreCase = true) }
-        if (removed) {
-            shareProviders[shareName]?.closeAllFiles()
-            shareProviders.remove(shareName)
-        }
-        return removed
-    }
-
-    fun addUser(userConfig: UserConfig) {
-        userConfigs[userConfig.username] = userConfig
-        updateAuthenticator()
-    }
-
-    fun removeUser(username: String) {
-        userConfigs.remove(username)
-        updateAuthenticator()
-    }
-
-    private fun updateAuthenticator() {
-        authenticator = AndroidAuthenticator(userConfigs, serverConfig.allowAnonymous)
-    }
-
-    fun start(): Boolean {
-        if (isRunning.get()) {
-            Log.w(TAG, "Server is already running")
-            return true
-        }
-
-        if (!checkPortAvailable(serverConfig.port)) {
-            onError?.invoke("端口 ${serverConfig.port} 已被占用")
-            return false
-        }
-
-        if (shareConfigs.isEmpty()) {
-            onError?.invoke("没有配置共享目录")
-            return false
-        }
-
-        updateAuthenticator()
-        initializeShares()
-
-        return try {
-            serverSocket = ServerSocket(serverConfig.port)
-            isRunning.set(true)
-            
-            serverJob = scope.launch {
-                acceptConnections()
-            }
-            
-            Log.i(TAG, "SMB Server started on port ${serverConfig.port}")
-            onServerStateChanged?.invoke(true)
-            true
-        } catch (e: IOException) {
-            Log.e(TAG, "Failed to start server", e)
-            onError?.invoke("启动服务失败: ${e.message}")
-            false
-        }
-    }
-
-    private fun checkPortAvailable(port: Int): Boolean {
-        return try {
-            ServerSocket(port).use { true }
-        } catch (e: IOException) {
-            false
-        }
-    }
-
-    private fun initializeShares() {
-        shareConfigs.filter { it.isEnabled }.forEach { config ->
-            val adapter = AndroidFileAdapter(context, config.path, config.isReadOnly)
-            shareProviders[config.shareName] = adapter
-            Log.i(TAG, "Initialized share: ${config.shareName} -> ${config.path}")
-        }
-    }
-
-    private suspend fun acceptConnections() {
-        while (isRunning.get() && serverSocket != null) {
-            try {
-                val clientSocket = serverSocket!!.accept()
-                handleClient(clientSocket)
-            } catch (e: IOException) {
-                if (isRunning.get()) {
-                    Log.e(TAG, "Error accepting connection", e)
-                }
-            }
-        }
-    }
-
-    private fun handleClient(socket: Socket) {
-        val clientId = "${socket.inetAddress.hostAddress}:${socket.port}"
-        
-        if (clientHandlers.size >= serverConfig.maxConnections) {
-            Log.w(TAG, "Max connections reached, rejecting client: $clientId")
-            try {
-                socket.close()
-            } catch (e: IOException) {
-                Log.e(TAG, "Error closing rejected connection", e)
-            }
-            return
-        }
-
-        val handler = ClientHandler(clientId, socket)
-        clientHandlers.add(handler)
-        onClientConnected?.invoke(clientId)
-        
-        Log.i(TAG, "Client connected: $clientId")
-
-        scope.launch {
-            try {
-                processClientConnection(socket, clientId)
-            } catch (e: Exception) {
-                Log.e(TAG, "Error processing client $clientId", e)
-            } finally {
-                disconnectClient(clientId)
-            }
-        }
-    }
-
-    private suspend fun processClientConnection(socket: Socket, clientId: String) {
-        val input = socket.getInputStream()
-        val output = socket.getOutputStream()
-        
-        val buffer = ByteArray(65536)
-        while (isRunning.get() && socket.isConnected && !socket.isClosed) {
-            val bytesRead = input.read(buffer)
-            if (bytesRead == -1) break
-            
-            val data = buffer.copyOf(bytesRead)
-            val response = processSmbRequest(data, clientId)
-            
-            if (response != null) {
-                output.write(response)
-                output.flush()
-            }
-        }
-    }
-
-    private fun processSmbRequest(data: ByteArray, clientId: String): ByteArray? {
-        return try {
-            SmbProtocolHandler(
-                data,
-                authenticator!!,
-                shareProviders,
-                serverConfig
-            ).process()
-        } catch (e: Exception) {
-            Log.e(TAG, "Error processing SMB request from $clientId", e)
-            null
-        }
-    }
-
-    private fun disconnectClient(clientId: String) {
-        val handler = clientHandlers.find { it.clientId == clientId }
-        handler?.let {
-            try {
-                it.socket.close()
-            } catch (e: IOException) {
-                Log.e(TAG, "Error closing client socket", e)
-            }
-            clientHandlers.remove(it)
-            onClientDisconnected?.invoke(clientId)
-            Log.i(TAG, "Client disconnected: $clientId")
-        }
-    }
-
-    fun stop() {
-        if (!isRunning.get()) return
-        
-        isRunning.set(false)
-        
-        clientHandlers.toList().forEach { handler ->
-            try {
-                handler.socket.close()
-            } catch (e: IOException) {
-                Log.e(TAG, "Error closing client socket", e)
-            }
-        }
-        clientHandlers.clear()
-
-        shareProviders.values.forEach { it.closeAllFiles() }
-
-        try {
-            serverSocket?.close()
-        } catch (e: IOException) {
-            Log.e(TAG, "Error closing server socket", e)
-        }
-        serverSocket = null
-
-        serverJob?.cancel()
-        serverJob = null
-
-        Log.i(TAG, "SMB Server stopped")
-        onServerStateChanged?.invoke(false)
-    }
-
-    fun isRunning(): Boolean = isRunning.get()
-
-    fun getConnectedClients(): List<ClientHandler> = clientHandlers.toList()
-
-    fun getConnectedClientCount(): Int = clientHandlers.size
-
-    fun getShares(): List<ShareConfig> = shareConfigs.toList()
-
-    fun getUsers(): List<UserConfig> = userConfigs.values.toList()
-
-    fun getServerInfo(): ServerInfo {
-        return ServerInfo(
-            isRunning = isRunning.get(),
-            port = serverConfig.port,
-            serverName = serverConfig.serverName,
-            workgroup = serverConfig.workgroup,
-            connectedClients = clientHandlers.size,
-            shareCount = shareConfigs.size
-        )
-    }
-
     data class ServerInfo(
         val isRunning: Boolean,
         val port: Int,
         val serverName: String,
         val workgroup: String,
         val connectedClients: Int,
-        val shareCount: Int
+        val shareCount: Int,
+        val errorMessage: String? = null
     )
+
+    // ------------------------------------------------------------------ 配置
+
+    fun configure(server: ServerConfig, shares: List<ShareConfig>, users: List<UserConfig>) {
+        serverConfig = server
+        userConfigs = users.associateBy { it.username }
+        shareConfigs = shares
+        if (running.get()) syncShareProviders()
+    }
+
+    fun updateShares(shares: List<ShareConfig>) {
+        shareConfigs = shares
+        if (running.get()) syncShareProviders()
+    }
+
+    fun updateUsers(users: List<UserConfig>) {
+        userConfigs = users.associateBy { it.username }
+    }
+
+    private fun syncShareProviders() {
+        val enabled = shareConfigs.filter { it.isEnabled }
+        val wanted = enabled.associateBy { it.shareName }
+
+        shareProviders.keys.filterNot { wanted.containsKey(it) }.forEach { name ->
+            shareProviders.remove(name)?.closeAllFiles()
+            Log.i(tag, "共享已下线: $name")
+        }
+
+        enabled.forEach { share ->
+            val existing = shareProviders[share.shareName]
+            if (existing == null) {
+                shareProviders[share.shareName] = AndroidFileAdapter(share.path, share.isReadOnly)
+                Log.i(tag, "共享已上线: ${share.shareName} -> ${share.path}")
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ 启停
+
+    fun start(): Boolean {
+        if (!running.compareAndSet(false, true)) {
+            Log.w(tag, "服务已在运行")
+            return true
+        }
+
+        val enabledShares = shareConfigs.filter { it.isEnabled }
+        if (enabledShares.isEmpty()) {
+            running.set(false)
+            onError?.invoke("没有启用中的共享目录")
+            return false
+        }
+
+        val socket = try {
+            ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(serverConfig.port), BACKLOG)
+            }
+        } catch (e: IOException) {
+            running.set(false)
+            Log.e(tag, "绑定端口 ${serverConfig.port} 失败", e)
+            onError?.invoke("无法监听端口 ${serverConfig.port}: ${e.message}")
+            return false
+        }
+
+        serverSocket = socket
+        syncShareProviders()
+        clientExecutor = Executors.newCachedThreadPool { runnable ->
+            Thread(runnable, "smb-client").apply { isDaemon = true }
+        }
+
+        acceptThread = Thread({ acceptLoop(socket) }, "smb-accept").apply {
+            isDaemon = true
+            start()
+        }
+
+        Log.i(tag, "SMB 服务已启动，端口 ${serverConfig.port}，共享 ${shareProviders.size} 个")
+        onServerStateChanged?.invoke(true)
+        return true
+    }
+
+    fun stop() {
+        if (!running.compareAndSet(true, false)) return
+
+        acceptThread?.interrupt()
+        acceptThread = null
+
+        runCatching { serverSocket?.close() }
+            .onFailure { Log.e(tag, "关闭监听套接字失败", it) }
+        serverSocket = null
+
+        clientHandlers.values.forEach { handler -> runCatching { handler.socket.close() } }
+        clientHandlers.clear()
+
+        clientExecutor?.let { executor ->
+            executor.shutdownNow()
+            runCatching { executor.awaitTermination(2, TimeUnit.SECONDS) }
+        }
+        clientExecutor = null
+
+        shareProviders.values.forEach { provider -> provider.closeAllFiles() }
+        shareProviders.clear()
+        authenticator.disconnectAll()
+
+        Log.i(tag, "SMB 服务已停止")
+        onServerStateChanged?.invoke(false)
+    }
+
+    fun isRunning(): Boolean = running.get()
+
+    // ------------------------------------------------------------------ 连接
+
+    private fun acceptLoop(socket: ServerSocket) {
+        while (running.get()) {
+            val clientSocket = try {
+                socket.accept()
+            } catch (e: IOException) {
+                if (running.get()) Log.e(tag, "accept 失败", e)
+                break
+            }
+            registerClient(clientSocket)
+        }
+    }
+
+    private fun registerClient(socket: Socket) {
+        val clientId = "${socket.inetAddress.hostAddress}:${socket.port}"
+        val limit = serverConfig.maxConnections.coerceAtLeast(1)
+
+        if (clientHandlers.size >= limit) {
+            Log.w(tag, "连接数已达上限 $limit，拒绝 $clientId")
+            runCatching { socket.close() }
+            return
+        }
+
+        clientHandlers[clientId] = ClientHandler(clientId, socket)
+        onClientConnected?.invoke(clientId)
+        Log.i(tag, "客户端接入: $clientId")
+
+        val executor = clientExecutor
+        if (executor == null) {
+            runCatching { socket.close() }
+            return
+        }
+        executor.execute { serveClient(clientId, socket) }
+    }
+
+    private fun serveClient(clientId: String, socket: Socket) {
+        val handler = SmbProtocolHandler(
+            authenticator = authenticator,
+            shareProviders = { shareProviders },
+            serverConfig = { serverConfig }
+        )
+
+        try {
+            socket.soTimeout = SOCKET_READ_TIMEOUT_MS
+            val input = socket.getInputStream()
+            val output = socket.getOutputStream()
+            val buffer = ByteArray(READ_BUFFER_SIZE)
+
+            while (running.get() && !socket.isClosed) {
+                val bytesRead = try {
+                    input.read(buffer)
+                } catch (e: java.net.SocketTimeoutException) {
+                    continue
+                }
+                if (bytesRead < 0) break
+                if (bytesRead == 0) continue
+
+                val response = handler.process(buffer.copyOf(bytesRead)) ?: continue
+                output.write(response)
+                output.flush()
+            }
+        } catch (e: Exception) {
+            if (running.get()) Log.e(tag, "处理客户端 $clientId 失败", e)
+        } finally {
+            handler.close()
+            disconnectClient(clientId)
+        }
+    }
+
+    private fun disconnectClient(clientId: String) {
+        val handler = clientHandlers.remove(clientId) ?: return
+        runCatching { handler.socket.close() }
+        onClientDisconnected?.invoke(clientId)
+        Log.i(tag, "客户端断开: $clientId")
+    }
+
+    // ------------------------------------------------------------------ 查询
+
+    fun getConnectedClients(): List<ClientHandler> = clientHandlers.values.toList()
+
+    fun getConnectedClientCount(): Int = clientHandlers.size
+
+    fun getShares(): List<ShareConfig> = shareConfigs
+
+    fun getUsers(): List<UserConfig> = userConfigs.values.toList()
+
+    fun getActiveSessionCount(): Int = authenticator.getActiveSessionCount()
+
+    fun getServerInfo(): ServerInfo = ServerInfo(
+        isRunning = running.get(),
+        port = serverConfig.port,
+        serverName = serverConfig.serverName,
+        workgroup = serverConfig.workgroup,
+        connectedClients = clientHandlers.size,
+        shareCount = shareProviders.size
+    )
+
+    private companion object {
+        const val BACKLOG = 50
+        const val READ_BUFFER_SIZE = 64 * 1024
+        const val SOCKET_READ_TIMEOUT_MS = 60_000
+    }
 }

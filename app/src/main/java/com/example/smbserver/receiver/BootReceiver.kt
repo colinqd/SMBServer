@@ -4,43 +4,38 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import androidx.core.content.ContextCompat
+import com.example.smbserver.manager.ConfigManager
 import com.example.smbserver.service.SmbForegroundService
 
+/**
+ * 开机自启。
+ *
+ * 配置统一从 [ConfigManager] 读取（历史版本直接用另一个 prefs 文件名，导致开关永远不生效）。
+ */
 class BootReceiver : BroadcastReceiver() {
 
-    companion object {
-        private const val TAG = "BootReceiver"
-        const val PREFS_NAME = "smb_server_prefs"
-        const val KEY_AUTO_START = "auto_start"
-        const val KEY_PORT = "port"
-        const val KEY_SERVER_NAME = "server_name"
-    }
+    private val tag = "BootReceiver"
 
     override fun onReceive(context: Context, intent: Intent) {
-        Log.i(TAG, "Received broadcast: ${intent.action}")
-        
-        if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
-            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val autoStart = prefs.getBoolean(KEY_AUTO_START, false)
-            
-            if (autoStart) {
-                val port = prefs.getInt(KEY_PORT, 4450)
-                val serverName = prefs.getString(KEY_SERVER_NAME, "ANDROID-SMB") ?: "ANDROID-SMB"
-                
-                val serviceIntent = Intent(context, SmbForegroundService::class.java).apply {
-                    action = SmbForegroundService.ACTION_START
-                    putExtra(SmbForegroundService.EXTRA_PORT, port)
-                    putExtra(SmbForegroundService.EXTRA_SERVER_NAME, serverName)
-                }
-                
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                    context.startForegroundService(serviceIntent)
-                } else {
-                    context.startService(serviceIntent)
-                }
-                
-                Log.i(TAG, "Auto-starting SMB server on boot")
-            }
+        if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
+
+        val configManager = ConfigManager.getInstance(context)
+        if (!configManager.isAutoStartEnabled()) {
+            Log.i(tag, "未开启开机自启")
+            return
         }
+        if (configManager.shares.value.none { it.isEnabled }) {
+            Log.w(tag, "没有启用中的共享，跳过自启")
+            return
+        }
+
+        val serviceIntent = Intent(context, SmbForegroundService::class.java).apply {
+            action = SmbForegroundService.ACTION_START
+        }
+        runCatching {
+            ContextCompat.startForegroundService(context, serviceIntent)
+            Log.i(tag, "开机自启 SMB 服务")
+        }.onFailure { Log.e(tag, "自启失败", it) }
     }
 }
