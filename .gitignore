@@ -16,3 +16,10 @@ local.properties
 
 .kotlin/
 *.log
+
+# ????
+*.xml
+!app/src/main/res/**/*.xml
+!app/src/main/AndroidManifest.xml
+*.png
+build-*.log
