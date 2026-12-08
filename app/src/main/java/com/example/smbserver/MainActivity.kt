@@ -53,6 +53,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var sharesAdapter: SharesAdapter
     private lateinit var usersAdapter: UsersAdapter
 
+    /** 当前打开的共享对话框；选目录回来后把路径回填到这个输入框。 */
+    private var directoryPickerBinding: DialogAddShareBinding? = null
+
     private val permissionLevels: List<PermissionLevel> get() = PermissionLevel.entries
 
     private val serviceConnection = object : ServiceConnection {
@@ -91,10 +94,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** 目录选择结果回填到当前打开的共享对话框，而不是直接新建共享。 */
     private val directoryPickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
-        uri?.let { addShareFromUri(it) }
+        if (uri == null) return@registerForActivityResult
+        onDirectoryPicked(uri)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -387,11 +392,68 @@ class MainActivity : AppCompatActivity() {
                 saveShare(binding, original, dialog)
             }
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                directoryPickerBinding = binding
                 directoryPickerLauncher.launch(null)
             }
         }
+        dialog.setOnDismissListener { directoryPickerBinding = null }
         dialog.show()
     }
+
+    /**
+     * 把系统目录选择器的结果回填到对话框。
+     *
+     * SAF 返回的是 content:// 子树 URI，而服务端走 java.io.File，
+     * 因此必须把 documentId 反解成本地绝对路径；解不出时给出可操作的提示，
+     * 而不是默默失败让用户对空输入框干瞪眼。
+     */
+    private fun onDirectoryPicked(uri: Uri) {
+        val binding = directoryPickerBinding
+        val resolved = StorageUtils.resolveTreeUri(this, uri)
+
+        if (binding == null) {
+            // 对话框已不在（如配置变更导致重进），退回直接新建的旧行为。
+            if (resolved != null) addShareFromPath(resolved) else showSnackbar(
+                "无法将所选目录转换为本地路径：${StorageUtils.describe(uri)}"
+            )
+            return
+        }
+
+        if (resolved == null) {
+            binding.etPath.error = null
+            AlertDialog.Builder(this)
+                .setTitle("无法使用该目录")
+                .setMessage(
+                    "所选目录无法映射到本地路径，服务端暂时只能共享真实文件路径。\n\n" +
+                        "所选位置：${StorageUtils.describe(uri)}\n\n" +
+                        "请改选「内部存储」或其子目录（如 Download、DCIM），或手动填写以 / 开头的路径。"
+                )
+                .setPositiveButton("知道了", null)
+                .show()
+            return
+        }
+
+        binding.etPath.setText(resolved)
+        binding.etPath.error = null
+        if (binding.etShareName.text.isNullOrBlank()) {
+            binding.etShareName.setText(suggestShareName(resolved))
+        }
+
+        // 持久化读权限，便于后续需要从 SAF 读取时使用（失败不影响已回填的路径）。
+        runCatching {
+            contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        }
+
+        if (!java.io.File(resolved).canRead()) {
+            showSnackbar("该目录目前不可读，可能需要「所有文件访问权限」")
+        }
+    }
+
+    private fun suggestShareName(path: String): String =
+        path.trimEnd('/').substringAfterLast('/').ifBlank { "Share" }
 
     private fun saveShare(binding: DialogAddShareBinding, original: ShareConfig?, dialog: AlertDialog) {
         val shareName = binding.etShareName.text?.toString()?.trim().orEmpty()
@@ -434,13 +496,9 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun addShareFromUri(uri: Uri) {
-        val path = StorageUtils.resolveTreeUri(this, uri)
-        if (path == null) {
-            showSnackbar("无法将所选目录转换为本地路径，请手动填写")
-            return
-        }
-        val name = path.substringAfterLast('/').ifBlank { "Share" }
+    /** 对话框已不在时的兼容路径：直接按路径新建共享。 */
+    private fun addShareFromPath(path: String) {
+        val name = suggestShareName(path)
         val share = ShareConfig(shareName = name, path = path)
         if (!configManager.addShare(share)) {
             showSnackbar("已存在同名共享：$name")
