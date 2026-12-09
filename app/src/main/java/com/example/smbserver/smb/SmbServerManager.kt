@@ -54,7 +54,9 @@ class SmbServerManager(
     data class ClientHandler(
         val clientId: String,
         val socket: Socket,
-        val connectedAt: Long = System.currentTimeMillis()
+        val connectedAt: Long = System.currentTimeMillis(),
+        /** 最近一次收到客户端数据的时间，用于空闲连接回收。 */
+        @Volatile var lastActivityAt: Long = System.currentTimeMillis()
     )
 
     data class ServerInfo(
@@ -218,8 +220,14 @@ class SmbServerManager(
             serverConfig = { serverConfig }
         )
 
+        val client = clientHandlers[clientId]
+        var closeReason = "连接结束"
+
         try {
             socket.soTimeout = SOCKET_READ_TIMEOUT_MS
+            // 让内核负责探测失联对端，并降低小包延迟
+            runCatching { socket.keepAlive = true }
+            runCatching { socket.tcpNoDelay = true }
             val input = socket.getInputStream()
             val output = socket.getOutputStream()
             val buffer = ByteArray(READ_BUFFER_SIZE)
@@ -228,28 +236,51 @@ class SmbServerManager(
                 val bytesRead = try {
                     input.read(buffer)
                 } catch (e: java.net.SocketTimeoutException) {
+                    // 空闲超时：回收长期无任何报文的连接，避免占满 maxConnections。
+                    // 阈值可配置，0 表示不主动断开。
+                    val now = System.currentTimeMillis()
+                    val timeoutMinutes = serverConfig.idleTimeoutMinutes
+                    val idleMs = now - (client?.lastActivityAt ?: now)
+                    if (timeoutMinutes > 0 &&
+                        idleMs >= TimeUnit.MINUTES.toMillis(timeoutMinutes.toLong())
+                    ) {
+                        closeReason = "空闲超时 ${idleMs / 1000}s"
+                        break
+                    }
                     continue
                 }
-                if (bytesRead < 0) break
+                if (bytesRead < 0) {
+                    closeReason = "客户端关闭"
+                    break
+                }
                 if (bytesRead == 0) continue
 
+                client?.lastActivityAt = System.currentTimeMillis()
                 val response = handler.process(buffer.copyOf(bytesRead)) ?: continue
                 output.write(response)
                 output.flush()
             }
         } catch (e: Exception) {
+            closeReason = "异常 ${e.javaClass.simpleName}"
             if (running.get()) Log.e(tag, "处理客户端 $clientId 失败", e)
         } finally {
             handler.close()
-            disconnectClient(clientId)
+            disconnectClient(clientId, closeReason)
         }
     }
 
-    private fun disconnectClient(clientId: String) {
+    private fun disconnectClient(clientId: String, reason: String) {
         val handler = clientHandlers.remove(clientId) ?: return
         runCatching { handler.socket.close() }
         onClientDisconnected?.invoke(clientId)
-        Log.i(tag, "客户端断开: $clientId")
+        Log.i(tag, "客户端断开: $clientId（$reason）")
+    }
+
+    /** 网络地址变化或主动维护时，断开所有存量连接，让客户端重新建连。 */
+    fun disconnectAllClients(reason: String) {
+        if (clientHandlers.isEmpty()) return
+        Log.i(tag, "断开所有客户端: $reason（${clientHandlers.size} 个）")
+        clientHandlers.values.forEach { runCatching { it.socket.close() } }
     }
 
     // ------------------------------------------------------------------ 查询

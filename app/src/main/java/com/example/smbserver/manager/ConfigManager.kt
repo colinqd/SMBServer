@@ -37,6 +37,9 @@ class ConfigManager private constructor(context: Context) {
     private val _autoStart = MutableStateFlow(boolPref(KEY_AUTO_START, false))
     val autoStart: StateFlow<Boolean> = _autoStart
 
+    private val _highPerfMode = MutableStateFlow(boolPref(KEY_HIGH_PERF_MODE, false))
+    val highPerfMode: StateFlow<Boolean> = _highPerfMode
+
     init {
         migrateLegacyPasswords()
     }
@@ -48,8 +51,10 @@ class ConfigManager private constructor(context: Context) {
         const val KEY_SERVER_NAME = "server_name"
         const val KEY_WORKGROUP = "workgroup"
         const val KEY_MAX_CONNECTIONS = "max_connections"
+        const val KEY_IDLE_TIMEOUT_MINUTES = "idle_timeout_minutes"
         const val KEY_ALLOW_ANONYMOUS = "allow_anonymous"
         const val KEY_AUTO_START = "auto_start"
+        const val KEY_HIGH_PERF_MODE = "high_perf_mode"
         const val KEY_SHARES = "shares"
         const val KEY_USERS = "users"
 
@@ -57,6 +62,7 @@ class ConfigManager private constructor(context: Context) {
         const val DEFAULT_SERVER_NAME = "ANDROID-SMB"
         const val DEFAULT_WORKGROUP = "WORKGROUP"
         const val DEFAULT_MAX_CONNECTIONS = 10
+        const val DEFAULT_IDLE_TIMEOUT_MINUTES = 30
 
         @Volatile
         private var instance: ConfigManager? = null
@@ -76,6 +82,7 @@ class ConfigManager private constructor(context: Context) {
             .putString(KEY_SERVER_NAME, config.serverName)
             .putString(KEY_WORKGROUP, config.workgroup)
             .putInt(KEY_MAX_CONNECTIONS, config.maxConnections)
+            .putInt(KEY_IDLE_TIMEOUT_MINUTES, config.idleTimeoutMinutes)
             .putBoolean(KEY_ALLOW_ANONYMOUS, config.allowAnonymous)
             .apply()
         _serverConfig.value = config
@@ -86,6 +93,8 @@ class ConfigManager private constructor(context: Context) {
         serverName = stringPref(KEY_SERVER_NAME, DEFAULT_SERVER_NAME).ifBlank { DEFAULT_SERVER_NAME },
         workgroup = stringPref(KEY_WORKGROUP, DEFAULT_WORKGROUP).ifBlank { DEFAULT_WORKGROUP },
         maxConnections = intPref(KEY_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS).coerceIn(1, 128),
+        idleTimeoutMinutes = intPref(KEY_IDLE_TIMEOUT_MINUTES, DEFAULT_IDLE_TIMEOUT_MINUTES)
+            .coerceIn(0, 1440),
         allowAnonymous = boolPref(KEY_ALLOW_ANONYMOUS, false)
     )
 
@@ -114,6 +123,14 @@ class ConfigManager private constructor(context: Context) {
     }
 
     fun isAutoStartEnabled(): Boolean = _autoStart.value
+
+    @Synchronized
+    fun setHighPerfMode(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_HIGH_PERF_MODE, enabled).apply()
+        _highPerfMode.value = enabled
+    }
+
+    fun isHighPerfModeEnabled(): Boolean = _highPerfMode.value
 
     // ---------------------------------------------------------------- 共享目录
 
@@ -252,6 +269,7 @@ class ConfigManager private constructor(context: Context) {
                 put("serverName", server.serverName)
                 put("workgroup", server.workgroup)
                 put("maxConnections", server.maxConnections)
+                put("idleTimeoutMinutes", server.idleTimeoutMinutes)
                 put("allowAnonymous", server.allowAnonymous)
             })
             put("shares", JSONArray().apply {
@@ -288,6 +306,10 @@ class ConfigManager private constructor(context: Context) {
                 serverName = serverJson.getString("serverName"),
                 workgroup = serverJson.optString("workgroup", DEFAULT_WORKGROUP),
                 maxConnections = serverJson.optInt("maxConnections", DEFAULT_MAX_CONNECTIONS),
+                idleTimeoutMinutes = serverJson.optInt(
+                    "idleTimeoutMinutes",
+                    DEFAULT_IDLE_TIMEOUT_MINUTES
+                ).coerceIn(0, 1440),
                 allowAnonymous = serverJson.optBoolean("allowAnonymous", false)
             )
         )

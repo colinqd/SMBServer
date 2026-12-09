@@ -71,6 +71,21 @@
 
         </com.google.android.material.textfield.TextInputLayout>
 
+        <com.google.android.material.textfield.TextInputLayout
+            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:hint="空闲断连阈值（分钟，0=不断开）">
+
+            <com.google.android.material.textfield.TextInputEditText
+                android:id="@+id/et_idle_timeout"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:inputType="number" />
+
+        </com.google.android.material.textfield.TextInputLayout>
+
         <com.google.android.material.materialswitch.MaterialSwitch
             android:id="@+id/sw_allow_anonymous"
             android:layout_width="match_parent"
@@ -84,6 +99,21 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
             android:text="开机自动启动" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/sw_high_perf"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="高性能模式（息屏持续传输，耗电增加）" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btn_battery_opt"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="忽略电池优化" />
 
         <TextView
             android:layout_width="match_parent"

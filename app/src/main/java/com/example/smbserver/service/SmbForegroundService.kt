@@ -8,9 +8,16 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -25,11 +32,17 @@ import com.example.smbserver.smb.SmbServerManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * SMB 服务的前台服务容器。
@@ -68,6 +81,10 @@ class SmbForegroundService : Service() {
 
     private var notificationManager: NotificationManager? = null
     private var startRequested = false
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var cpuWakeLock: PowerManager.WakeLock? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var notificationJob: Job? = null
 
     inner class LocalBinder : Binder() {
         fun getService(): SmbForegroundService = this@SmbForegroundService
@@ -83,6 +100,7 @@ class SmbForegroundService : Service() {
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         createNotificationChannel()
         setupServerCallbacks()
+        registerNetworkCallback()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -93,7 +111,13 @@ class SmbForegroundService : Service() {
                 stopServer()
                 stopSelf()
             }
-            else -> Unit
+            else -> {
+                // START_STICKY 被系统重启时 intent 为 null，需要自动恢复监听
+                if (intent == null) {
+                    Log.i(tag, "服务被系统重启，自动恢复 SMB 服务")
+                    startServer()
+                }
+            }
         }
         return START_STICKY
     }
@@ -139,7 +163,11 @@ class SmbForegroundService : Service() {
 
         scope.launch {
             val success = withContext(Dispatchers.IO) { smbServerManager.start() }
-            if (!success) {
+            if (success) {
+                acquireWifiLock()
+                acquireCpuWakeLock()
+                startNotificationTicker()
+            } else {
                 _isRunning.value = false
                 refreshNotification()
                 stopSelf()
@@ -149,6 +177,10 @@ class SmbForegroundService : Service() {
 
     fun stopServer() {
         startRequested = false
+        releaseWifiLock()
+        releaseCpuWakeLock()
+        notificationJob?.cancel()
+        notificationJob = null
         smbServerManager.stop()
         _isRunning.value = false
         _connectedClients.value = 0
@@ -177,6 +209,108 @@ class SmbForegroundService : Service() {
         }
     }
 
+    // ------------------------------------------------------------------ 保活
+
+    /** 服务运行期间持有 Wi-Fi 高性能锁，避免锁屏后 Wi-Fi 省电导致传输中断。 */
+    @Suppress("DEPRECATION")
+    private fun acquireWifiLock() {
+        if (wifiLock?.isHeld == true) return
+        val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            ?: return
+        val lock = wifiLock ?: wifiManager.createWifiLock(
+            WifiManager.WIFI_MODE_FULL_HIGH_PERF,
+            "SmbServer:wifi"
+        ).apply {
+            setReferenceCounted(false)
+            wifiLock = this
+        }
+        runCatching { lock.acquire() }
+            .onFailure { Log.w(tag, "获取 Wi-Fi 锁失败", it) }
+    }
+
+    private fun releaseWifiLock() {
+        wifiLock?.let { lock ->
+            runCatching { if (lock.isHeld) lock.release() }
+                .onFailure { Log.w(tag, "释放 Wi-Fi 锁失败", it) }
+        }
+        wifiLock = null
+    }
+
+    /** 高性能模式下额外持有 CPU 唤醒锁，保证息屏时大文件传输不被挂起。 */
+    private fun acquireCpuWakeLock() {
+        if (!configManager.isHighPerfModeEnabled()) return
+        if (cpuWakeLock?.isHeld == true) return
+        val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+        val lock = cpuWakeLock ?: powerManager.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK,
+            "SmbServer:cpu"
+        ).apply {
+            setReferenceCounted(false)
+            cpuWakeLock = this
+        }
+        runCatching { lock.acquire() }
+            .onFailure { Log.w(tag, "获取 CPU 唤醒锁失败", it) }
+    }
+
+    private fun releaseCpuWakeLock() {
+        cpuWakeLock?.let { lock ->
+            runCatching { if (lock.isHeld) lock.release() }
+                .onFailure { Log.w(tag, "释放 CPU 唤醒锁失败", it) }
+        }
+        cpuWakeLock = null
+    }
+
+    // ------------------------------------------------------------------ 网络变化
+
+    private fun registerNetworkCallback() {
+        if (networkCallback != null) return
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = handleNetworkChanged()
+            override fun onLost(network: Network) = handleNetworkChanged()
+            override fun onLinkPropertiesChanged(
+                network: Network,
+                linkProperties: LinkProperties
+            ) = handleNetworkChanged()
+        }
+        runCatching { cm.registerNetworkCallback(request, callback) }
+            .onSuccess { networkCallback = callback }
+            .onFailure { Log.w(tag, "注册网络回调失败", it) }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val callback = networkCallback ?: return
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        runCatching { cm?.unregisterNetworkCallback(callback) }
+        networkCallback = null
+    }
+
+    /** 本机地址变化时更新状态并断开旧连接，客户端会自动用新地址重连。 */
+    private fun handleNetworkChanged() {
+        val newIp = NetworkManager.getLocalIpv4(this)
+        if (newIp == _serverIp.value) return
+        Log.i(tag, "本机地址变化: ${_serverIp.value} -> $newIp")
+        _serverIp.value = newIp
+        if (smbServerManager.isRunning()) {
+            smbServerManager.disconnectAllClients("本机地址变化")
+            refreshNotification()
+        }
+    }
+
+    /** 每分钟刷新通知，让“最近活动”时间保持更新。 */
+    private fun startNotificationTicker() {
+        notificationJob?.cancel()
+        notificationJob = scope.launch {
+            while (isActive) {
+                delay(60_000)
+                if (_isRunning.value) refreshNotification()
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ 通知
 
     private fun createNotificationChannel() {
@@ -195,12 +329,13 @@ class SmbForegroundService : Service() {
     private fun startForegroundWithNotification() {
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceCompat.startForeground(
-                this,
-                NOTIFICATION_ID,
-                notification,
+            // Android 14+ 使用 specialUse，避免 Android 15 对 dataSync 的 6 小时后台时限
+            val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            } else {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
+            }
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -238,8 +373,12 @@ class SmbForegroundService : Service() {
             error != null -> "SMB 服务启动失败"
             else -> "SMB 服务已停止"
         }
+        val lastActivity = smbServerManager.getConnectedClients().maxOfOrNull { it.lastActivityAt }
+            ?.let { SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(it)) }
         val content = when {
-            running && ip != null -> "smb://$ip:${configManager.serverConfig.value.port} · $clients 个连接"
+            running && ip != null ->
+                "smb://$ip:${configManager.serverConfig.value.port} · $clients 个连接" +
+                    (lastActivity?.let { " · 最近活动 $it" } ?: "")
             running -> "运行中 · $clients 个连接"
             error != null -> error
             else -> "点击打开应用"
@@ -259,7 +398,8 @@ class SmbForegroundService : Service() {
 
     override fun onDestroy() {
         Log.i(tag, "onDestroy")
-        smbServerManager.stop()
+        unregisterNetworkCallback()
+        stopServer()
         scope.cancel()
         super.onDestroy()
     }

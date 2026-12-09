@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.IBinder
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.Menu
 import android.view.MenuItem
@@ -227,8 +228,24 @@ class MainActivity : AppCompatActivity() {
         binding.etServerName.setText(current.serverName)
         binding.etWorkgroup.setText(current.workgroup)
         binding.etMaxConnections.setText(current.maxConnections.toString())
+        binding.etIdleTimeout.setText(current.idleTimeoutMinutes.toString())
         binding.swAllowAnonymous.isChecked = current.allowAnonymous
         binding.swAutoStart.isChecked = configManager.isAutoStartEnabled()
+        binding.swHighPerf.isChecked = configManager.isHighPerfModeEnabled()
+
+        binding.btnBatteryOpt.setOnClickListener {
+            val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (powerManager.isIgnoringBatteryOptimizations(packageName)) {
+                showSnackbar("已忽略电池优化，无需重复设置")
+            } else {
+                runCatching {
+                    startActivity(
+                        Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                            .setData(Uri.parse("package:$packageName"))
+                    )
+                }.onFailure { showSnackbar("无法打开电池优化设置") }
+            }
+        }
 
         AlertDialog.Builder(this)
             .setTitle("设置")
@@ -236,12 +253,17 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("保存") { _, _ ->
                 val port = binding.etPort.text?.toString()?.toIntOrNull()
                 val maxConnections = binding.etMaxConnections.text?.toString()?.toIntOrNull()
+                val idleTimeout = binding.etIdleTimeout.text?.toString()?.toIntOrNull()
                 if (port == null || port !in 1024..65535) {
                     showSnackbar("端口需在 1024-65535 之间")
                     return@setPositiveButton
                 }
                 if (maxConnections == null || maxConnections < 1) {
                     showSnackbar("最大连接数必须大于 0")
+                    return@setPositiveButton
+                }
+                if (idleTimeout == null || idleTimeout !in 0..1440) {
+                    showSnackbar("空闲断连阈值需在 0-1440 分钟之间（0=不断开）")
                     return@setPositiveButton
                 }
                 configManager.saveServerConfig(
@@ -252,10 +274,12 @@ class MainActivity : AppCompatActivity() {
                         workgroup = binding.etWorkgroup.text?.toString()?.ifBlank { current.workgroup }
                             ?: current.workgroup,
                         maxConnections = maxConnections,
+                        idleTimeoutMinutes = idleTimeout,
                         allowAnonymous = binding.swAllowAnonymous.isChecked
                     )
                 )
                 configManager.setAutoStart(binding.swAutoStart.isChecked)
+                configManager.setHighPerfMode(binding.swHighPerf.isChecked)
                 renderStatus()
                 showSnackbar("设置已保存，重启服务后生效")
             }
