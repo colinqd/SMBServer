@@ -19,7 +19,8 @@ local.properties
 __pycache__/
 *.pyc
 
-# ????
+# debug artifacts
+/tmp/
 *.xml
 !app/src/main/res/**/*.xml
 !app/src/main/AndroidManifest.xml

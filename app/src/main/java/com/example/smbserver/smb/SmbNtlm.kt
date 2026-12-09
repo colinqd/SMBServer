@@ -123,13 +123,19 @@ internal object SmbNtlm {
      * NegTokenInit，mechTypes 只列 NTLMSSP。
      */
     fun spnegoNegotiateBlob(): ByteArray {
-        val mechList = derSequence(derSequence(NTLM_OID))
+        // NegTokenInit ::= SEQUENCE { mechTypes [0] MechTypeList, ... }
+        // MechTypeList ::= SEQUENCE OF MechType，所以 [0] 内只能有一层 SEQUENCE。
+        val mechList = derSequence(NTLM_OID)
         val mechTypes = derTagged(0, mechList)
         val negTokenInit = derSequence(mechTypes)
 
         val inner = LeBuf(64)
         inner.bytes(SPNEGO_OID)
-        inner.bytes(negTokenInit)
+        // GSS-API InitialContextToken 的第二个字段是 innerContextToken，
+        // SPNEGO 里固定是 CHOICE 的 negTokenInit [0]（显式标签），
+        // 即 0x60 { OID, [0] { SEQUENCE { ... } } }。缺了这层 [0] 时
+        // jcifs-ng 会在 NegTokenInit.parse 里把 SEQUENCE 强转成 ASN1TaggedObject 而抛异常。
+        inner.bytes(derTagged(0, negTokenInit))
         return der(0x60, inner.toByteArray()) // GSS-API InitialContextToken
     }
 

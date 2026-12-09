@@ -43,13 +43,21 @@ class SmbProtocolHandler(
 
     private var inbound = ByteArray(0)
 
+    /** 同一复合请求里最近一次 CREATE 打开的句柄，用于解析 related 操作的 FileId。 */
+    private var relatedHandleId = 0L
+
     private class Session(
         val id: Long,
         val info: AndroidAuthenticator.SessionInfo,
         val sessionKey: ByteArray?
     )
 
-    private class Tree(val id: Int, val shareName: String, val adapter: AndroidFileAdapter)
+    private class Tree(
+        val id: Int,
+        val shareName: String,
+        val adapter: AndroidFileAdapter?,
+        val isIpc: Boolean = false
+    )
 
     private class OpenHandle(
         val id: Long,
@@ -61,8 +69,12 @@ class SmbProtocolHandler(
         val adapterFileId: String?,
         val readOnly: Boolean,
         var dirCursor: Int = 0,
-        var deleteOnClose: Boolean = false
-    )
+        var deleteOnClose: Boolean = false,
+        val isPipe: Boolean = false
+    ) {
+        /** 命名管道（IPC$）的待读数据：客户端先写请求，再读响应。 */
+        val pipeInbox = ArrayDeque<ByteArray>()
+    }
 
     private class Response(val status: Int, val body: ByteArray, val treeId: Int? = null)
 
@@ -120,15 +132,18 @@ class SmbProtocolHandler(
     // ------------------------------------------------------------------ 报文组包
 
     private fun handlePacket(packet: ByteArray): ByteArray? {
+        // SMB1 协商请求远短于 SMB2 头部，必须在长度检查之前处理
+        if (isSmb1(packet)) return handleSmb1(packet)
         if (packet.size < Smb2.HEADER_SIZE) return null
         for (i in 0 until 4) {
             if (packet[i] != Smb2.PROTOCOL_ID[i]) {
-                Log.w(tag, "非 SMB2 报文，忽略")
+                Log.w(tag, "非 SMB2 报文，忽略（首字节 0x${(packet[0].toInt() and 0xFF).toString(16)}）")
                 return null
             }
         }
 
         val frames = mutableListOf<ByteArray>()
+        relatedHandleId = 0L
         var offset = 0
 
         while (offset + Smb2.HEADER_SIZE <= packet.size) {
@@ -140,6 +155,7 @@ class SmbProtocolHandler(
 
             val payloadEnd = if (nextCommand == 0L) packet.size else minOf(offset + nextCommand.toInt(), packet.size)
             val body = packet.copyOfRange(offset, payloadEnd)
+            Log.i(tag, "收到命令 0x${command.toString(16)} msgId=$messageId treeId=$treeId bodyLen=${body.size} next=$nextCommand")
 
             val response = try {
                 dispatch(command, body, treeId, sessionId)
@@ -229,7 +245,7 @@ class SmbProtocolHandler(
             Smb2.CMD_QUERY_INFO -> onQueryInfo(message)
             Smb2.CMD_SET_INFO -> onSetInfo(message)
             Smb2.CMD_CANCEL -> Response(Smb2.STATUS_SUCCESS, ByteArray(0))
-            Smb2.CMD_IOCTL -> Response(Smb2.STATUS_NOT_SUPPORTED, errorBody())
+            Smb2.CMD_IOCTL -> onIoctl(message)
             else -> {
                 Log.w(tag, "未实现的命令 0x${command.toString(16)}")
                 Response(Smb2.STATUS_NOT_SUPPORTED, errorBody())
@@ -265,6 +281,17 @@ class SmbProtocolHandler(
 
         dialect = chosen
         val config = serverConfig()
+
+        // 客户端必須允许签名，否则后续会话无法建立
+        if (securityMode and Smb2.SIGNING_ENABLED == 0) {
+            Log.w(tag, "客户端未启用签名（不影响无签名模式）")
+        }
+        Log.i(tag, "协商完成：方言 0x${chosen.toString(16)}，服务器 ${config.serverName}")
+        return Response(Smb2.STATUS_SUCCESS, negotiateBody(chosen))
+    }
+
+    /** 构造 NEGOTIATE 响应体（纯 SMB2 与 SMB1 包裹的协商共用）。 */
+    private fun negotiateBody(chosen: Int): ByteArray {
         val spnego = SmbNtlm.spnegoNegotiateBlob()
 
         val body = LeBuf(128)
@@ -283,13 +310,84 @@ class SmbProtocolHandler(
         body.u16(spnego.size)
         body.u32(0)
         body.bytes(spnego)
+        return body.toByteArray()
+    }
 
-        // 客户端必须允许签名，否则后续会话无法建立
-        if (securityMode and Smb2.SIGNING_ENABLED == 0) {
-            Log.w(tag, "客户端未启用签名（不影响无签名模式）")
+    // -------------------------------------------------- SMB1 协商兼容（0xFFSMB）
+
+    /**
+     * 不少客户端（Windows 资源管理器、pysmb、部分安卓文件管理器）会先用 SMB1 报文头
+     * 携带 SMB2 方言列表做探测，期望服务端直接用 SMB2 NEGOTIATE 响应回复。
+     * 只识别 0xFF 'S' 'M' 'B'，其余一律不处理。
+     */
+    private fun isSmb1(packet: ByteArray): Boolean =
+        packet.size >= 32 &&
+            (packet[0].toInt() and 0xFF) == 0xFF &&
+            packet[1] == 'S'.code.toByte() &&
+            packet[2] == 'M'.code.toByte() &&
+            packet[3] == 'B'.code.toByte()
+
+    private fun handleSmb1(packet: ByteArray): ByteArray? {
+        val command = packet[4].toInt() and 0xFF
+        if (command != SMB1_CMD_NEGOTIATE) {
+            Log.w(tag, "收到不支持的 SMB1 命令 0x${command.toString(16)}，返回 STATUS_NOT_SUPPORTED")
+            return smb1Error(packet, Smb2.STATUS_NOT_SUPPORTED)
         }
-        Log.i(tag, "协商完成：方言 0x${chosen.toString(16)}，服务器 ${config.serverName}")
-        return Response(Smb2.STATUS_SUCCESS, body.toByteArray())
+
+        val dialects = parseSmb1Dialects(packet)
+        Log.i(tag, "收到 SMB1 协商请求，方言：$dialects")
+
+        val offersSmb2 = dialects.contains(SMB1_DIALECT_SMB2_WILDCARD) ||
+            dialects.contains(SMB1_DIALECT_SMB2_202)
+        if (!offersSmb2) {
+            // 部分客户端（如 jcifs-ng 默认配置）只用 NT LM 0.12 探测，但实际具备 SMB2 能力。
+            // 仍回 SMB 2.??? 通配引导其切换到 SMB2；真正的 SMB1-only 客户端本来也无法服务。
+            Log.w(tag, "SMB1 方言未声明 SMB2，仍按 SMB 2.??? 引导切换")
+        }
+
+        // 按 MS-SMB2 3.3.5.3.1：回 DialectRevision=0x02FF（SMB 2.???），
+        // 客户端随后会再发一个完整的 SMB2 NEGOTIATE。
+        // 关键：这里绝不能回 0x0210 或 0xFFFF —— jcifs-ng 只在收到 0x02FF/0x0202 时才继续，
+        // 否则抛 “This client does not support the negotiated dialect.”
+        dialect = Smb2.DIALECT_2_1
+        Log.i(tag, "SMB1 协商→SMB2 通配 0x02FF，等待 SMB2 NEGOTIATE")
+        return buildFrame(
+            Smb2.CMD_NEGOTIATE,
+            Response(Smb2.STATUS_SUCCESS, negotiateBody(Smb2.DIALECT_2_WILDCARD)),
+            0L, 0, 0L
+        )
+    }
+
+    /** 解析 SMB1 NEGOTIATE 请求中的方言字符串。 */
+    private fun parseSmb1Dialects(packet: ByteArray): List<String> {
+        if (packet.size < 35) return emptyList()
+        val byteCount = readU16(packet, 33)
+        var pos = 35
+        val end = minOf(35 + byteCount, packet.size)
+        val result = mutableListOf<String>()
+        while (pos < end) {
+            val marker = packet[pos].toInt() and 0xFF
+            pos++
+            if (marker != 0x02) break
+            val start = pos
+            while (pos < end && packet[pos].toInt() != 0) pos++
+            if (pos > end) break
+            result += String(packet, start, pos - start, Charsets.US_ASCII)
+            pos++ // 跳过结尾的 0 字节
+        }
+        return result
+    }
+
+    /** 通用 SMB1 错误响应（32 字节头 + WordCount=0 + ByteCount=0）。 */
+    private fun smb1Error(packet: ByteArray, status: Int): ByteArray {
+        val out = ByteArray(35)
+        System.arraycopy(packet, 0, out, 0, 32)
+        writeU32(out, 5, (status.toLong() and 0xFFFFFFFFL))
+        out[9] = ((packet[9].toInt() or 0x80) and 0xFF).toByte()
+        out[32] = 0                                // WordCount = 0
+        out[33] = 0                                // ByteCount = 0
+        out[34] = 0
+        return out
     }
 
     // ------------------------------------------------------------- SESSION_SETUP
@@ -377,12 +475,24 @@ class SmbProtocolHandler(
         }
 
         val ntHash = hexToBytes(user.ntHash) ?: return null
-        val domain = auth.domain.ifEmpty { serverConfig().workgroup }
 
         val key = if (auth.ntResponse.size == 24) {
             NtlmCrypto.verifyNtlmV1(ntHash, auth.ntResponse, serverChallenge)
         } else {
-            NtlmCrypto.verifyNtlmV2(ntHash, user.username, domain, auth.ntResponse, serverChallenge)
+            // 客户端可能用空域名、自己填的域名或我们的工作组名计算 NTLMv2 哈希，逐个尝试
+            val domains = LinkedHashSet(listOf(auth.domain, serverConfig().workgroup, ""))
+            domains.asSequence()
+                .mapNotNull { d ->
+                    NtlmCrypto.verifyNtlmV2(ntHash, user.username, d, auth.ntResponse, serverChallenge)
+                }
+                .firstOrNull()
+        }
+        if (key == null) {
+            Log.w(
+                tag,
+                "NTLM 校验失败：user=${auth.userName} domain='${auth.domain}' " +
+                    "ntLen=${auth.ntResponse.size} lmLen=${auth.lmResponse.size}"
+            )
         }
         return key?.let { Credentials(user.username, it, false) }
     }
@@ -411,17 +521,38 @@ class SmbProtocolHandler(
         val path = req.slice(pathOffset, pathLength).toString(Charsets.UTF_16LE)
 
         val shareName = path.trimEnd('\\').substringAfterLast('\\')
-        val adapter = shareProviders()[shareName]
-            ?: shareProviders().entries.firstOrNull { it.key.equals(shareName, ignoreCase = true) }?.value
-            ?: return Response(Smb2.STATUS_BAD_NETWORK_NAME, errorBody())
 
-        if (!authenticator.authorize(session?.info, shareName, false)) {
+        // IPC$ 是 SMB 的约定虚拟共享（命名管道入口），客户端列共享、查询服务器信息都靠它。
+        // 它不对应任何磁盘目录，要单独当虚拟树处理。
+        if (shareName.equals(IPC_SHARE, ignoreCase = true)) {
+            if (session == null) return Response(Smb2.STATUS_USER_SESSION_DELETED, errorBody())
+            val treeId = nextTreeId.getAndIncrement()
+            trees[treeId] = Tree(treeId, IPC_SHARE, adapter = null, isIpc = true)
+            Log.i(tag, "树连接：\\${serverConfig().serverName}$IPC_SHARE（命名管道，treeId=$treeId）")
+            val body = LeBuf(32)
+            body.u16(16)
+            body.u8(2)                              // ShareType: pipe
+            body.u8(0)
+            body.u32(0)
+            body.u32(0)
+            body.u32(0x001F01FF)
+            return Response(Smb2.STATUS_SUCCESS, body.toByteArray(), treeId)
+        }
+
+        // 共享名大小写不敏感（客户端常传大写 UNC），但内部句柄/适配器都以
+        // shareProviders 的真实键为准，否则后续 shareProviders()[handle.shareName] 会查不到。
+        val shareEntry = shareProviders().entries.firstOrNull { it.key.equals(shareName, ignoreCase = true) }
+            ?: return Response(Smb2.STATUS_BAD_NETWORK_NAME, errorBody())
+        val canonicalShare = shareEntry.key
+        val adapter = shareEntry.value
+
+        if (!authenticator.authorize(session?.info, canonicalShare, false)) {
             return Response(Smb2.STATUS_ACCESS_DENIED, errorBody())
         }
 
         val treeId = nextTreeId.getAndIncrement()
-        trees[treeId] = Tree(treeId, shareName, adapter)
-        Log.i(tag, "树连接：\\${serverConfig().serverName}\$shareName (treeId=$treeId)")
+        trees[treeId] = Tree(treeId, canonicalShare, adapter)
+        Log.i(tag, "树连接：\\${serverConfig().serverName}\\$canonicalShare (treeId=$treeId)")
 
         val body = LeBuf(32)
         body.u16(16)
@@ -437,7 +568,7 @@ class SmbProtocolHandler(
         val tree = trees.remove(treeId)
             ?: return Response(Smb2.STATUS_INVALID_HANDLE, errorBody())
         handles.values.filter { it.treeId == treeId }.forEach { handle ->
-            handle.adapterFileId?.let { tree.adapter.closeFile(it) }
+            handle.adapterFileId?.let { tree.adapter?.closeFile(it) }
             handles.remove(handle.id)
         }
         return Response(Smb2.STATUS_SUCCESS, structSize4())
@@ -466,6 +597,9 @@ class SmbProtocolHandler(
 
         val rawName = req.slice(nameOffset, nameLength).toString(Charsets.UTF_16LE)
         val relPath = rawName.trim('\\', '/').replace('\\', '/')
+
+        if (tree.isIpc) return onCreatePipe(relPath, tree, treeId)
+
         val wantDirectory = createOptions and Smb2.FILE_DIRECTORY_FILE.toLong() != 0L
         val deleteOnClose = createOptions and Smb2.FILE_DELETE_ON_CLOSE.toLong() != 0L
         val writeIntent = wantsWrite(desiredAccess) || deleteOnClose
@@ -474,7 +608,7 @@ class SmbProtocolHandler(
             return Response(Smb2.STATUS_ACCESS_DENIED, errorBody())
         }
 
-        val adapter = tree.adapter
+        val adapter = tree.adapter ?: return Response(Smb2.STATUS_INVALID_HANDLE, errorBody())
         val existing = adapter.getFileInfo(relPath)
         val exists = existing != null
         val existsAsDir = existing?.isDirectory == true
@@ -565,6 +699,7 @@ class SmbProtocolHandler(
     }
 
     private fun createSuccess(handle: OpenHandle, adapter: AndroidFileAdapter, action: Int): Response {
+        relatedHandleId = handle.id
         val info = adapter.getFileInfo(handle.relPath)
         val size = info?.size ?: 0L
         val modified = info?.lastModified ?: System.currentTimeMillis()
@@ -590,6 +725,42 @@ class SmbProtocolHandler(
         return Response(Smb2.STATUS_SUCCESS, body.toByteArray())
     }
 
+    /**
+     * IPC$ 下的命名管道。只实现共享枚举链路用到的几个端点（主要是 srvsvc），
+     * 其余名字统一回 OBJECT_NAME_NOT_FOUND，让客户端自己回退。
+     */
+    private fun onCreatePipe(pipeName: String, tree: Tree, treeId: Int): Response {
+        val name = pipeName.trim('\\', '/').lowercase()
+        if (name !in SUPPORTED_PIPES) {
+            Log.w(tag, "IPC$ 不支持的管道：$name")
+            return Response(Smb2.STATUS_OBJECT_NAME_NOT_FOUND, errorBody())
+        }
+
+        val handleId = nextHandleId.getAndIncrement()
+        val handle = OpenHandle(
+            id = handleId, treeId = treeId, shareName = tree.shareName,
+            relPath = name, name = name, isDirectory = false,
+            adapterFileId = null, readOnly = false, isPipe = true
+        )
+        handles[handleId] = handle
+
+        val body = LeBuf(96)
+        body.u16(89)
+        body.u8(0)                                          // OplockLevel: none
+        body.u8(0)                                          // Flags
+        body.u32(Smb2.FILE_OPENED.toLong())
+        body.u64(0); body.u64(0); body.u64(0); body.u64(0)
+        body.u64(0)                                         // AllocationSize
+        body.u64(0)                                         // EndOfFile
+        body.u32(0)                                         // FileAttributes
+        body.u32(0)
+        body.u64(handle.id)
+        body.u64(handle.id)
+        body.u32(0)                                         // CreateContextsOffset
+        body.u32(0)                                         // CreateContextsLength
+        return Response(Smb2.STATUS_SUCCESS, body.toByteArray())
+    }
+
     // ------------------------------------------------------------------ CLOSE
 
     private fun onClose(message: ByteArray): Response {
@@ -606,7 +777,7 @@ class SmbProtocolHandler(
         val size = info?.size ?: 0L
         val modified = info?.lastModified ?: System.currentTimeMillis()
 
-        if (handle.deleteOnClose && !handle.isDirectory) {
+        if (handle.deleteOnClose) {
             adapter?.deleteFile(handle.relPath)
         }
 
@@ -646,6 +817,14 @@ class SmbProtocolHandler(
         val handleId = readFileId(message)
 
         val handle = handles[handleId] ?: return Response(Smb2.STATUS_FILE_CLOSED, errorBody())
+
+        // 命名管道：客户端先写请求、再读响应，这里从队列里取回已生成的应答
+        if (handle.isPipe) {
+            val queued = handle.pipeInbox.removeFirstOrNull() ?: ByteArray(0)
+            val take = if (length in 1 until queued.size) length else queued.size
+            return readResponse(queued.copyOf(take))
+        }
+
         if (handle.isDirectory) return Response(Smb2.STATUS_INVALID_PARAMETER, errorBody())
         val adapter = shareProviders()[handle.shareName] ?: return Response(Smb2.STATUS_INVALID_HANDLE, errorBody())
         val fileId = handle.adapterFileId ?: return Response(Smb2.STATUS_FILE_CLOSED, errorBody())
@@ -654,6 +833,10 @@ class SmbProtocolHandler(
         val data = adapter.readFile(fileId, offset, requested)
             ?: return Response(Smb2.STATUS_END_OF_FILE, errorBody())
 
+        return readResponse(data)
+    }
+
+    private fun readResponse(data: ByteArray): Response {
         val body = LeBuf(16 + data.size)
         body.u16(17)
         body.u8(Smb2.HEADER_SIZE + 16)
@@ -677,6 +860,22 @@ class SmbProtocolHandler(
         val handleId = readFileId(message)
 
         val handle = handles[handleId] ?: return Response(Smb2.STATUS_FILE_CLOSED, errorBody())
+
+        // 命名管道：收到的字节要么是 BIND，要么是 RPC 请求，先生成应答堆到读队列
+        if (handle.isPipe) {
+            val data = req.slice(dataOffset, length)
+            val reply = rpcReply(data)
+            if (reply != null) handle.pipeInbox.addLast(reply)
+            val body = LeBuf(16)
+            body.u16(17)
+            body.u16(0)
+            body.u32(data.size.toLong())
+            body.u32(0)
+            body.u16(0)
+            body.u16(0)
+            return Response(Smb2.STATUS_SUCCESS, body.toByteArray())
+        }
+
         if (!authenticator.authorize(session?.info, handle.shareName, true)) {
             return Response(Smb2.STATUS_ACCESS_DENIED, errorBody())
         }
@@ -731,20 +930,35 @@ class SmbProtocolHandler(
             return Response(Smb2.STATUS_NO_MORE_FILES, errorBody())
         }
 
-        val buffer = LeBuf(4096)
-        var emitted = 0
+        // 先按输出缓冲区上限收集条目，再拼接，便于正确回填 NextEntryOffset：
+        // 只有确认后面还会追加条目时，才写非 0 的 NextEntryOffset，
+        // 并且除最后一条外都补齐到 8 字节对齐（MS-FSCC 要求）。
+        val chunks = ArrayList<ByteArray>()
         var index = handle.dirCursor
+        var total = 0
         while (index < matching.size) {
-            val entry = matching[index]
-            val encoded = encodeDirectoryEntry(infoClass, entry)
-            if (emitted > 0 && buffer.size + encoded.size > outputLength) break
-            val entryOffset = buffer.size
-            buffer.bytes(encoded)
-            emitted++
+            val encoded = encodeDirectoryEntry(infoClass, matching[index])
+            val padded = (encoded.size + 7) and 7.inv()
+            if (chunks.isNotEmpty() && total + padded > outputLength) break
+            chunks.add(encoded)
+            total += padded
             index++
-            if (index < matching.size) {
-                val nextEntry = buffer.size
-                buffer.setU32(entryOffset, (nextEntry - entryOffset).toLong())
+        }
+
+        if (chunks.isEmpty()) {
+            handle.dirCursor = index
+            return Response(Smb2.STATUS_NO_MORE_FILES, errorBody())
+        }
+
+        val buffer = LeBuf(total + 8)
+        for (i in chunks.indices) {
+            val entry = chunks[i]
+            val offset = buffer.size
+            buffer.bytes(entry)
+            if (i < chunks.lastIndex) {
+                val padded = (entry.size + 7) and 7.inv()
+                if (padded > entry.size) buffer.zeros(padded - entry.size)
+                buffer.setU32(offset, (buffer.size - offset).toLong())
             }
         }
 
@@ -799,10 +1013,14 @@ class SmbProtocolHandler(
                 buf.u32(0)              // EaSize
                 if (withShortName) {
                     buf.u8(0)           // ShortNameLength
-                    buf.u8(0)
+                    buf.u8(0)           // Reserved1
                     buf.zeros(24)       // ShortName
                 }
                 if (withFileId) {
+                    // FILE_ID_BOTH_DIRECTORY_INFORMATION 在 ShortName 之后还有一个
+                    // 2 字节 Reserved2，FileId 起于偏移 96、FileName 起于 104；
+                    // 漏写这 2 字节会让客户端按固定偏移解析时整体错位 2 字节。
+                    if (withShortName) buf.u16(0)   // Reserved2
                     buf.u64(info.name.hashCode().toLong() and 0xFFFFFFFFL)
                 }
                 buf.bytes(name)
@@ -1083,9 +1301,159 @@ class SmbProtocolHandler(
         return buf.toByteArray()
     }
 
+    // ---------------------------------------------------------------- IOCTL
+
+    /**
+     * IOCTL 兼容子集。安卓/桌面客户端在挂载共享后普遍会做一次协商校验与网卡信息探测，
+     * 若这里直接回 STATUS_NOT_SUPPORTED，很多客户端会认为服务器不可用而直接报错。
+     */
+    private fun onIoctl(message: ByteArray): Response {
+        if (message.size < Smb2.HEADER_SIZE + 56) return Response(Smb2.STATUS_INVALID_PARAMETER, errorBody())
+        val req = SmbReq(message, 0, message.size)
+        req.seek(64)
+        req.u16()                                   // StructureSize
+        req.u16()                                   // Reserved
+        val ctlCode = req.u32()
+        req.u64()                                   // FileId.Persistent
+        req.u64()                                   // FileId.Volatile
+        val inputOffset = req.u32().toInt()
+        val inputCount = req.u32().toInt()
+        req.u32()                                   // MaxInputResponse
+        req.u32()                                   // OutputOffset
+        req.u32()                                   // OutputCount
+        req.u32()                                   // MaxOutputResponse
+        req.u32()                                   // Flags
+        req.u32()                                   // Reserved2
+
+        return when (ctlCode) {
+            FSCTL_VALIDATE_NEGOTIATE_INFO -> {
+                val out = LeBuf(24)
+                out.u32(0L)                          // Capabilities
+                out.bytes(serverGuid)
+                out.u16(Smb2.SIGNING_ENABLED)        // SecurityMode
+                out.u16(if (dialect == 0) Smb2.DIALECT_2_1 else dialect)
+                Log.i(tag, "IOCTL 协商校验：回传方言 0x${dialect.toString(16)}")
+                Response(Smb2.STATUS_SUCCESS, ioctlResponse(ctlCode, out.toByteArray()))
+            }
+
+            FSCTL_QUERY_NETWORK_INTERFACE_INFO -> {
+                Response(Smb2.STATUS_SUCCESS, ioctlResponse(ctlCode, networkInterfaceInfo()))
+            }
+
+            FSCTL_SRV_ENUMERATE_SNAPSHOTS -> {
+                val out = LeBuf(12)
+                out.u32(0L)                          // NumberOfSnapshots
+                out.u32(0L)                          // NumberOfSnapshotsReturned
+                out.u32(0L)                          // StringLength
+                Response(Smb2.STATUS_SUCCESS, ioctlResponse(ctlCode, out.toByteArray()))
+            }
+
+            FSCTL_DFS_GET_REFERRALS -> {
+                Log.i(tag, "IOCTL DFS 引用请求，按非 DFS 处理")
+                Response(Smb2.STATUS_FS_DRIVER_REQUIRED, errorBody())
+            }
+
+            FSCTL_PIPE_TRANSCEIVE -> {
+                val handleId = readFileId(message)
+                if (handles[handleId]?.isPipe != true) {
+                    Response(Smb2.STATUS_INVALID_HANDLE, errorBody())
+                } else {
+                    val inData = if (inputCount > 0 && inputOffset >= 0 &&
+                        inputOffset + inputCount <= message.size
+                    ) {
+                        message.copyOfRange(inputOffset, inputOffset + inputCount)
+                    } else {
+                        ByteArray(0)
+                    }
+                    val out = rpcReply(inData) ?: ByteArray(0)
+                    Response(Smb2.STATUS_SUCCESS, ioctlResponse(ctlCode, out))
+                }
+            }
+
+            else -> {
+                Log.w(tag, "未实现的 IOCTL 0x${ctlCode.toString(16)}")
+                Response(Smb2.STATUS_NOT_SUPPORTED, errorBody())
+            }
+        }
+    }
+
+    /**
+     * 构造 IOCTL 响应。响应固定头 48 字节，数据缓冲区紧跟其后（偏移 64 + 48 = 112，8 字节对齐）；
+     * 声明偏移必须和实际写入位置一致，否则客户端会读出错位的内容。
+     */
+    private fun ioctlResponse(ctlCode: Long, output: ByteArray): ByteArray {
+        val bufferOffset = Smb2.HEADER_SIZE + 48
+        val body = LeBuf(48 + output.size)
+        body.u16(49)                                // StructureSize
+        body.u16(0)                                 // Reserved
+        body.u32(ctlCode)
+        body.u64(0)                                 // FileId.Persistent
+        body.u64(0)                                 // FileId.Volatile
+        body.u32(0)                                 // InputOffset
+        body.u32(0)                                 // InputCount
+        body.u32(bufferOffset.toLong())             // OutputOffset
+        body.u32(output.size.toLong())              // OutputCount
+        body.u32(0)                                 // Flags
+        body.u32(0)                                 // Reserved2
+        body.bytes(output)
+        return body.toByteArray()
+    }
+
+    /** 根据 RPC PDU 类型生成应答：BIND 回 bind_ack，请求回共享枚举结果。 */
+    private fun rpcReply(pdu: ByteArray): ByteArray? = when (SmbRpc.ptype(pdu)) {
+        SmbRpc.PTYPE_BIND -> {
+            Log.i(tag, "SRVSVC 管道：收到 BIND，返回 bind_ack")
+            SmbRpc.bindAck(pdu)
+        }
+        SmbRpc.PTYPE_REQUEST -> {
+            val shares = shareProviders().keys.map { it to "" }
+            Log.i(tag, "SRVSVC 管道：收到 RPC 请求 callId=${SmbRpc.callId(pdu)}，返回 ${shares.size} 个共享")
+            SmbRpc.shareEnumResponse(SmbRpc.callId(pdu), shares)
+        }
+        else -> null
+    }
+
+    /** 回传一个 IPv4 网卡条目（NETWORK_INTERFACE_INFO，152 字节）。 */
+    private fun networkInterfaceInfo(): ByteArray {
+        val buf = LeBuf(152)
+        buf.u32(0L)                                 // Next
+        buf.u32(1L)                                 // IfIndex
+        buf.u32(0L)                                 // Capability
+        buf.u32(0L)                                 // Reserved
+        buf.u64(1_000_000_000L)                     // LinkSpeed
+        buf.u16(2)                                  // AF_INET
+        buf.u16(445)                                // Port
+        buf.bytes(localIpv4())
+        buf.zeros(8)                                // sin_zero
+        buf.zeros(112)                              // sockaddr_storage 补齐
+        return buf.toByteArray()
+    }
+
+    private fun localIpv4(): ByteArray {
+        return try {
+            val interfaces = java.net.NetworkInterface.getNetworkInterfaces()
+                ?: return byteArrayOf(127, 0, 0, 1)
+            for (ni in interfaces) {
+                if (!ni.isUp || ni.isLoopback) continue
+                for (address in ni.inetAddresses) {
+                    val ip = address as? java.net.Inet4Address ?: continue
+                    if (ip.isLoopbackAddress) continue
+                    return ip.address
+                }
+            }
+            byteArrayOf(127, 0, 0, 1)
+        } catch (e: Exception) {
+            byteArrayOf(127, 0, 0, 1)
+        }
+    }
+
     private fun readFileId(message: ByteArray): Long {
         val offset = accordingToCommand(message)
-        return if (offset + 8 <= message.size) readU64(message, offset) else 0L
+        if (offset + 8 > message.size) return 0L
+        val raw = readU64(message, offset)
+        // 复合（related）操作：客户端把后续请求的 FileId 填成全 0xFF，
+        // 语义是“沿用同一复合包里上一条 CREATE 打开的句柄”。
+        return if (raw == -1L) relatedHandleId else raw
     }
 
     /** CREATE 的 FileId 在响应里，其余命令的 FileId 偏移不同，这里按命令定位。 */
@@ -1149,5 +1517,21 @@ class SmbProtocolHandler(
         const val MAX_READ_SIZE = 1 shl 20
         const val MAX_WRITE_SIZE = 1 shl 20
         const val MAX_TRANSACT_SIZE = 1 shl 20
+
+        // ---------------------------------------------------- SMB1 兼容常量
+        const val SMB1_CMD_NEGOTIATE = 0x72
+        const val SMB1_DIALECT_SMB2_202 = "SMB 2.002"
+        const val SMB1_DIALECT_SMB2_WILDCARD = "SMB 2.???"
+
+        // ---------------------------------------------------- IOCTL 控制码
+        const val FSCTL_VALIDATE_NEGOTIATE_INFO = 0x00140204L
+        const val FSCTL_QUERY_NETWORK_INTERFACE_INFO = 0x001401FCL
+        const val FSCTL_SRV_ENUMERATE_SNAPSHOTS = 0x00144064L
+        const val FSCTL_DFS_GET_REFERRALS = 0x00601900L
+        const val FSCTL_PIPE_TRANSCEIVE = 0x0011C017L
+
+        // ---------------------------------------------------- 命名管道
+        const val IPC_SHARE = "IPC$"
+        val SUPPORTED_PIPES = setOf("srvsvc", "lsarpc", "samr", "winreg", "netlogon")
     }
 }

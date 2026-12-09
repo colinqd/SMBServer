@@ -43,6 +43,9 @@ internal object Smb2 {
     const val DIALECT_2_0_2 = 0x0202
     const val DIALECT_2_1 = 0x0210
 
+    /** SMB 2.??? 通配方言，用于 SMB1 ComNegotiate → SMB2 引导。 */
+    const val DIALECT_2_WILDCARD = 0x02FF
+
     const val GLOBAL_CAP_DFS = 0x00000001
     const val GLOBAL_CAP_LARGE_MTU = 0x00000004
 
@@ -71,6 +74,7 @@ internal object Smb2 {
     const val STATUS_FILE_IS_A_DIRECTORY = -1073741638 // 0xC00000BA
     const val STATUS_NOT_A_DIRECTORY = -1073741565 // 0xC0000103
     const val STATUS_INSUFFICIENT_RESOURCES = -1073741801 // 0xC0000017
+    const val STATUS_FS_DRIVER_REQUIRED = -1073740697 // 0xC0000467
 
     // ------------------------------------------------------------- CreateAction
     const val FILE_SUPERSEDED = 0
