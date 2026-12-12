@@ -13,9 +13,13 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * 单个客户端连接的 SMB2 协议状态机。
  *
- * 实现范围（SMB 2.0.2 / 2.1，不带加密/签名）：
+ * 实现范围（SMB 2.0.2 / 2.1，不带加密，支持 SMB 2.1 签名 HMAC-SHA256）：
  * NEGOTIATE / SESSION_SETUP(NTLMv2) / LOGOFF / TREE_CONNECT / TREE_DISCONNECT /
  * CREATE / CLOSE / FLUSH / READ / WRITE / QUERY_DIRECTORY / QUERY_INFO / SET_INFO / ECHO。
+ *
+ * 签名说明：Windows 11 默认强制 SMB 签名（RequireSecuritySignature=True），
+ * 服务端在 NEGOTIATE 应答中置 SIGNING_ENABLED，客户端一旦启用即逐包校验请求签名、
+ * 并给除 NEGOTIATE 外的所有响应附加签名（会话密钥取 NTLMv2 的 SessionBaseKey）。
  *
  * 设计：一个连接一个实例，会话/树/句柄状态随连接生命周期存在；
  * 接收方向做了 NBSS 帧重组，因此上层可以任意分片读取。
@@ -33,6 +37,10 @@ class SmbProtocolHandler(
     private var dialect = 0
     private var session: Session? = null
     private var authPending = false
+    /** 客户端在 NEGOTIATE 中声明启用了签名，且服务端也支持。 */
+    private var signingEnabled = false
+    /** 客户端要求必须签名（SIGNING_REQUIRED），未签名的请求一律拒绝。 */
+    private var signingRequired = false
     private val serverChallenge = ByteArray(8)
     private val serverGuid = ByteArray(16).also { SecureRandom().nextBytes(it) }
 
@@ -155,16 +163,30 @@ class SmbProtocolHandler(
 
             val payloadEnd = if (nextCommand == 0L) packet.size else minOf(offset + nextCommand.toInt(), packet.size)
             val body = packet.copyOfRange(offset, payloadEnd)
-            Log.i(tag, "收到命令 0x${command.toString(16)} msgId=$messageId treeId=$treeId bodyLen=${body.size} next=$nextCommand")
+            Log.i(tag, "收到命令 0x${command.toString(16)} msgId=$messageId treeId=$treeId bodyLen=${body.size} next=$nextCommand signed=${isSigned(body)}")
 
-            val response = try {
+            val signatureError = verifySignature(command, body)
+            val response = signatureError ?: try {
                 dispatch(command, body, treeId, sessionId)
             } catch (e: Exception) {
                 Log.e(tag, "命令 0x${command.toString(16)} 处理异常", e)
                 Response(Smb2.STATUS_INVALID_PARAMETER, errorBody())
             }
 
-            frames += buildFrame(command, response, messageId, response.treeId ?: treeId, if (session != null) session!!.id else sessionId)
+            // 复合响应里 NextCommand 必须等于本条响应实际占用（含 8 字节对齐填充）的字节数，
+            // 而签名覆盖整段带填充的报文，所以先算好长度再组包、签名。
+            val frameLength = Smb2.HEADER_SIZE + response.body.size
+            val alignedLength = (frameLength + 7) / 8 * 8
+            val next = if (nextCommand == 0L) 0 else alignedLength
+            frames += buildFrame(
+                command = command,
+                response = response,
+                messageId = messageId,
+                treeId = response.treeId ?: treeId,
+                sessionId = if (session != null) session!!.id else sessionId,
+                nextCommand = next,
+                sign = shouldSignResponse(command)
+            )
 
             if (nextCommand == 0L) break
             offset += nextCommand.toInt()
@@ -173,39 +195,41 @@ class SmbProtocolHandler(
         if (frames.isEmpty()) return null
         if (frames.size == 1) return frames[0]
 
-        // 复合响应：串成链表，NextCommand 指向下一个响应的起点
+        // 复合响应：每条都已按 NextCommand 补齐并签名，直接拼接即可
         val out = ByteArrayOutputStream()
-        frames.forEachIndexed { index, frame ->
-            val isLast = index == frames.size - 1
-            if (!isLast) {
-                val aligned = (frame.size + 7) / 8 * 8
-                val padded = frame.copyOf(aligned)
-                writeU32(padded, 20, aligned.toLong())
-                out.write(padded)
-            } else {
-                out.write(frame)
-            }
-        }
+        frames.forEach { out.write(it) }
         return out.toByteArray()
     }
 
-    private fun buildFrame(command: Int, response: Response, messageId: Long, treeId: Int, sessionId: Long): ByteArray {
-        val buf = LeBuf(Smb2.HEADER_SIZE + response.body.size)
+    private fun buildFrame(
+        command: Int,
+        response: Response,
+        messageId: Long,
+        treeId: Int,
+        sessionId: Long,
+        nextCommand: Int,
+        sign: Boolean
+    ): ByteArray {
+        val bodyLength = Smb2.HEADER_SIZE + response.body.size
+        val totalLength = if (nextCommand > 0) (bodyLength + 7) / 8 * 8 else bodyLength
+        val buf = LeBuf(totalLength)
         buf.bytes(Smb2.PROTOCOL_ID)
         buf.u16(Smb2.HEADER_SIZE)
         buf.u16(1)                                  // CreditCharge
         buf.u32(response.status)
         buf.u16(command)
         buf.u16(64)                                 // CreditResponse
-        buf.u32(Smb2.FLAG_SERVER_TO_REDIR)
-        buf.u32(0)                                  // NextCommand
+        buf.u32((Smb2.FLAG_SERVER_TO_REDIR or (if (sign) Smb2.FLAG_SIGNED else 0)).toLong())
+        buf.u32(nextCommand.toLong())               // NextCommand
         buf.u64(messageId)
         buf.u32(0)                                  // ProcessId / async
         buf.u32(treeId)
         buf.u64(sessionId)
         buf.zeros(16)                               // Signature
         buf.bytes(response.body)
-        return buf.toByteArray()
+        if (totalLength > bodyLength) buf.zeros(totalLength - bodyLength)
+        val frame = buf.toByteArray()
+        return if (sign) signMessage(frame) else frame
     }
 
     private fun errorBody(): ByteArray {
@@ -282,11 +306,28 @@ class SmbProtocolHandler(
         dialect = chosen
         val config = serverConfig()
 
-        // 客户端必須允许签名，否则后续会话无法建立
-        if (securityMode and Smb2.SIGNING_ENABLED == 0) {
-            Log.w(tag, "客户端未启用签名（不影响无签名模式）")
+        // Windows 11 默认强制 SMB 签名（RequireSecuritySignature=True）。
+        // 客户端要求签名时必须启用签名，否则挂载会被拒（ERROR_EXTENDED_ERROR 1208）。
+        when {
+            securityMode and Smb2.SIGNING_REQUIRED != 0 -> {
+                signingEnabled = true
+                signingRequired = true
+            }
+            securityMode and Smb2.SIGNING_ENABLED != 0 -> {
+                signingEnabled = true
+                signingRequired = false
+            }
+            else -> {
+                signingEnabled = false
+                signingRequired = false
+                Log.w(tag, "客户端未启用签名，按无签名模式服务")
+            }
         }
-        Log.i(tag, "协商完成：方言 0x${chosen.toString(16)}，服务器 ${config.serverName}")
+        Log.i(
+            tag,
+            "协商完成：方言 0x${chosen.toString(16)}，服务器 ${config.serverName}，" +
+                "签名=${if (signingEnabled) if (signingRequired) "必需" else "启用" else "关闭"}"
+        )
         return Response(Smb2.STATUS_SUCCESS, negotiateBody(chosen))
     }
 
@@ -352,9 +393,13 @@ class SmbProtocolHandler(
         dialect = Smb2.DIALECT_2_1
         Log.i(tag, "SMB1 协商→SMB2 通配 0x02FF，等待 SMB2 NEGOTIATE")
         return buildFrame(
-            Smb2.CMD_NEGOTIATE,
-            Response(Smb2.STATUS_SUCCESS, negotiateBody(Smb2.DIALECT_2_WILDCARD)),
-            0L, 0, 0L
+            command = Smb2.CMD_NEGOTIATE,
+            response = Response(Smb2.STATUS_SUCCESS, negotiateBody(Smb2.DIALECT_2_WILDCARD)),
+            messageId = 0L,
+            treeId = 0,
+            sessionId = 0L,
+            nextCommand = 0,
+            sign = false
         )
     }
 
@@ -445,7 +490,10 @@ class SmbProtocolHandler(
         val info = authenticator.registerSession(resolved.username)
         val newSession = Session(newSessionId(), info, resolved.sessionKey)
         session = newSession
-        Log.i(tag, "会话已建立：${resolved.username}（无签名）")
+        Log.i(
+            tag,
+            "会话已建立：${resolved.username}（${if (signingEnabled) "已启用签名" else "无签名"}，密钥长度=${resolved.sessionKey?.size ?: 0}）"
+        )
 
         val token = SmbNtlm.spnegoResponse(0, null)
         val body = LeBuf(32)
@@ -1275,6 +1323,58 @@ class SmbProtocolHandler(
         return Response(Smb2.STATUS_SUCCESS, body.toByteArray())
     }
 
+    // ------------------------------------------------------------------ 签名
+
+    /**
+     * 校验客户端请求签名。返回非 null 表示校验失败，应直接回该错误响应。
+     *
+     * 规则（MS-SMB2 3.3.5.2.1）：
+     * - NEGOTIATE / SESSION_SETUP 阶段还没有会话密钥，不校验；
+     * - 未启用签名时不校验；
+     * - 客户端声明 SIGNING_REQUIRED 但报文未签名 → 拒绝；
+     * - 报文带签名则逐字节比对，失败 → 拒绝。
+     */
+    private fun verifySignature(command: Int, message: ByteArray): Response? {
+        if (!signingEnabled) return null
+        if (command == Smb2.CMD_NEGOTIATE || command == Smb2.CMD_SESSION_SETUP) return null
+        val key = session?.sessionKey ?: return null
+        if (message.size < Smb2.HEADER_SIZE) {
+            return Response(Smb2.STATUS_INVALID_PARAMETER, errorBody())
+        }
+
+        if (!isSigned(message)) {
+            if (signingRequired) {
+                Log.w(tag, "请求未签名，但会话要求签名：命令 0x${command.toString(16)}")
+                return Response(Smb2.STATUS_ACCESS_DENIED, errorBody())
+            }
+            return null
+        }
+
+        if (!SmbSigning.verify(message, key)) {
+            Log.w(tag, "签名校验失败：命令 0x${command.toString(16)}")
+            return Response(Smb2.STATUS_ACCESS_DENIED, errorBody())
+        }
+        return null
+    }
+
+    /** 会话建立后，除 NEGOTIATE 外所有响应都要签名（含 SESSION_SETUP 的成功应答）。 */
+    private fun shouldSignResponse(command: Int): Boolean {
+        if (!signingEnabled || command == Smb2.CMD_NEGOTIATE) return false
+        return session?.sessionKey != null
+    }
+
+    private fun isSigned(message: ByteArray): Boolean =
+        message.size >= Smb2.HEADER_SIZE &&
+            (readU32(message, 16) and Smb2.FLAG_SIGNED.toLong()) != 0L
+
+    /**
+     * SMB 2.1 签名：HMAC-SHA256(SessionKey, 整段报文)，Signature 域先清零，取结果前 16 字节。
+     */
+    private fun signMessage(message: ByteArray): ByteArray {
+        val key = session?.sessionKey ?: return message
+        return SmbSigning.sign(message, key)
+    }
+
     // ------------------------------------------------------------------ 工具
 
     private fun wantsWrite(access: Long): Boolean {
@@ -1314,30 +1414,38 @@ class SmbProtocolHandler(
         req.u16()                                   // StructureSize
         req.u16()                                   // Reserved
         val ctlCode = req.u32()
-        req.u64()                                   // FileId.Persistent
+        val requestFileId = req.u64()               // FileId.Persistent
         req.u64()                                   // FileId.Volatile
         val inputOffset = req.u32().toInt()
         val inputCount = req.u32().toInt()
         req.u32()                                   // MaxInputResponse
         req.u32()                                   // OutputOffset
         req.u32()                                   // OutputCount
-        req.u32()                                   // MaxOutputResponse
+        val maxOutputResponse = req.u32().toInt()   // MaxOutputResponse
         req.u32()                                   // Flags
         req.u32()                                   // Reserved2
 
         return when (ctlCode) {
             FSCTL_VALIDATE_NEGOTIATE_INFO -> {
+                val effectiveDialect = if (dialect == 0) Smb2.DIALECT_2_1 else dialect
+                // MS-SMB2 2.2.32.6：VALIDATE_NEGOTIATE_INFO 响应固定 24 字节，
+                // 只有 Capabilities/Guid/SecurityMode/Dialect，没有 ServerStartTime。
                 val out = LeBuf(24)
-                out.u32(0L)                          // Capabilities
+                // 必须与 NEGOTIATE 应答里公布的能力位一致，否则客户端会认为协商被篡改而断链。
+                out.u32(Smb2.GLOBAL_CAP_LARGE_MTU.toLong())   // Capabilities
                 out.bytes(serverGuid)
                 out.u16(Smb2.SIGNING_ENABLED)        // SecurityMode
-                out.u16(if (dialect == 0) Smb2.DIALECT_2_1 else dialect)
-                Log.i(tag, "IOCTL 协商校验：回传方言 0x${dialect.toString(16)}")
-                Response(Smb2.STATUS_SUCCESS, ioctlResponse(ctlCode, out.toByteArray()))
+                out.u16(effectiveDialect)
+                Log.i(
+                    tag,
+                    "IOCTL 协商校验：方言 0x${effectiveDialect.toString(16)}，" +
+                        "fileId=0x${requestFileId.toString(16)}，maxOut=$maxOutputResponse"
+                )
+                Response(Smb2.STATUS_SUCCESS, ioctlResponse(ctlCode, requestFileId, out.toByteArray()))
             }
 
             FSCTL_QUERY_NETWORK_INTERFACE_INFO -> {
-                Response(Smb2.STATUS_SUCCESS, ioctlResponse(ctlCode, networkInterfaceInfo()))
+                Response(Smb2.STATUS_SUCCESS, ioctlResponse(ctlCode, requestFileId, networkInterfaceInfo()))
             }
 
             FSCTL_SRV_ENUMERATE_SNAPSHOTS -> {
@@ -1345,7 +1453,7 @@ class SmbProtocolHandler(
                 out.u32(0L)                          // NumberOfSnapshots
                 out.u32(0L)                          // NumberOfSnapshotsReturned
                 out.u32(0L)                          // StringLength
-                Response(Smb2.STATUS_SUCCESS, ioctlResponse(ctlCode, out.toByteArray()))
+                Response(Smb2.STATUS_SUCCESS, ioctlResponse(ctlCode, requestFileId, out.toByteArray()))
             }
 
             FSCTL_DFS_GET_REFERRALS -> {
@@ -1366,7 +1474,7 @@ class SmbProtocolHandler(
                         ByteArray(0)
                     }
                     val out = rpcReply(inData) ?: ByteArray(0)
-                    Response(Smb2.STATUS_SUCCESS, ioctlResponse(ctlCode, out))
+                    Response(Smb2.STATUS_SUCCESS, ioctlResponse(ctlCode, requestFileId, out))
                 }
             }
 
@@ -1380,15 +1488,16 @@ class SmbProtocolHandler(
     /**
      * 构造 IOCTL 响应。响应固定头 48 字节，数据缓冲区紧跟其后（偏移 64 + 48 = 112，8 字节对齐）；
      * 声明偏移必须和实际写入位置一致，否则客户端会读出错位的内容。
+     * FileId 必须原样回传请求里的值（FSCTL_VALIDATE_NEGOTIATE_INFO 用全 0xFF）。
      */
-    private fun ioctlResponse(ctlCode: Long, output: ByteArray): ByteArray {
+    private fun ioctlResponse(ctlCode: Long, fileId: Long, output: ByteArray): ByteArray {
         val bufferOffset = Smb2.HEADER_SIZE + 48
         val body = LeBuf(48 + output.size)
         body.u16(49)                                // StructureSize
         body.u16(0)                                 // Reserved
         body.u32(ctlCode)
-        body.u64(0)                                 // FileId.Persistent
-        body.u64(0)                                 // FileId.Volatile
+        body.u64(fileId)                            // FileId.Persistent
+        body.u64(fileId)                            // FileId.Volatile
         body.u32(0)                                 // InputOffset
         body.u32(0)                                 // InputCount
         body.u32(bufferOffset.toLong())             // OutputOffset

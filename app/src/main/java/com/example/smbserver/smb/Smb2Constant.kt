@@ -143,6 +143,39 @@ internal object Smb2 {
     }
 }
 
+/**
+ * SMB 2.1 报文签名（HMAC-SHA256）。
+ *
+ * 签名覆盖整段 SMB2 报文（含头部），计算前把 Signature 域清零，取结果前 16 字节。
+ * SMB 3.x 改用 AES-CMAC，本服务端只协商到 2.1，因此只需这一种算法。
+ */
+internal object SmbSigning {
+
+    const val SIGNATURE_OFFSET = 48
+    const val SIGNATURE_LENGTH = 16
+
+    fun compute(message: ByteArray, sessionKey: ByteArray): ByteArray {
+        require(message.size >= Smb2.HEADER_SIZE) { "报文长度不足一个 SMB2 头" }
+        val blank = message.copyOf()
+        java.util.Arrays.fill(blank, SIGNATURE_OFFSET, SIGNATURE_OFFSET + SIGNATURE_LENGTH, 0)
+        return NtlmCrypto.hmacSha256(sessionKey, blank).copyOf(SIGNATURE_LENGTH)
+    }
+
+    /** 返回带签名的报文副本（不修改入参）。 */
+    fun sign(message: ByteArray, sessionKey: ByteArray): ByteArray {
+        val signature = compute(message, sessionKey)
+        val signed = message.copyOf()
+        System.arraycopy(signature, 0, signed, SIGNATURE_OFFSET, SIGNATURE_LENGTH)
+        return signed
+    }
+
+    fun verify(message: ByteArray, sessionKey: ByteArray): Boolean {
+        if (message.size < Smb2.HEADER_SIZE) return false
+        val actual = message.copyOfRange(SIGNATURE_OFFSET, SIGNATURE_OFFSET + SIGNATURE_LENGTH)
+        return java.security.MessageDigest.isEqual(compute(message, sessionKey), actual)
+    }
+}
+
 /** 小端字节缓冲，用于拼装 SMB2 响应体。 */
 internal class LeBuf(initial: Int = 128) {
 
