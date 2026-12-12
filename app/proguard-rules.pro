@@ -19,3 +19,11 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# RTSP 回调和 mp4parser 的反射/AspectJ 织入类。
+-keep class com.alexvas.rtsp.** { *; }
+-keep class org.mp4parser.** { *; }
+-keep class org.aspectj.** { *; }
+-dontwarn org.mp4parser.**
+-dontwarn org.slf4j.**
+-dontwarn org.aspectj.**

@@ -1,0 +1,38 @@
+Third-party notices for camera recording support
+=================================================
+
+1. RTSP client (source files vendored into app/src/main/java/com/alexvas/)
+   Origin: https://github.com/alexeyvasilyev/rtsp-client-android, tag 5.3.0
+   License: Apache License 2.0
+   Local modifications (Apache-2.0 permits this; files are marked in comments):
+   - RtpHeaderParser.java accepts interleaved channels 0-3 instead of only 0,
+     so audio sent on channels 2-3 is no longer discarded.
+   - AacParser.java supports multiple complete AAC access units per RTP packet
+     (RFC 3640 section 3.3.6).
+   - RtspClient.java emits every parsed AAC access unit to the listener.
+   Only the files needed for the RTSP client are included (no widget/decoder UI).
+
+2. androidx.media3:media3-common:1.4.1
+   androidx.media3:media3-container:1.4.1
+   Project: https://github.com/androidx/media
+   License: Apache License 2.0
+
+3. org.mp4parser:isoparser:1.9.56
+   org.mp4parser:muxer:1.9.56
+   Project: https://github.com/sannies/mp4parser
+   License: Apache License 2.0
+
+4. org.aspectj:aspectjrt:1.9.7
+   Project: https://www.eclipse.org/aspectj/
+   License: Eclipse Public License 2.0 (EPL-2.0)
+
+5. org.slf4j:slf4j-api:1.7.36
+   Project: https://www.slf4j.org/
+   License: MIT License
+
+Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
+EPL-2.0: https://www.eclipse.org/legal/epl-2.0/
+MIT License: https://opensource.org/licenses/MIT
+
+Full license texts are available from the upstream projects. Source code for
+the vendored RTSP client is available at the upstream repository and tag above.

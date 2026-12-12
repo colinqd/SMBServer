@@ -145,6 +145,9 @@ class MainActivity : AppCompatActivity() {
             smbService?.updateIpAddress()
             renderStatus()
         }
+        viewBinding.btnOpenCamera.setOnClickListener {
+            startActivity(Intent(this, com.example.smbserver.ui.CameraActivity::class.java))
+        }
         viewBinding.fabAddShare.setOnClickListener { showShareDialog(null) }
         viewBinding.fabAddUser.setOnClickListener { showUserDialog(null) }
     }

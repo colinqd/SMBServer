@@ -64,6 +64,12 @@ dependencies {
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.material)
     implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.media3.common)
+    implementation(libs.media3.container)
+    implementation(libs.mp4parser.isoparser)
+    implementation(libs.mp4parser.muxer)
+    implementation(libs.aspectjrt)
+    implementation(libs.slf4j.api)
 
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)

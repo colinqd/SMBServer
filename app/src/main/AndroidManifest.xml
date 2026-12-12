@@ -49,6 +49,28 @@
                 android:value="Local SMB file sharing server" />
         </service>
 
+        <activity
+            android:name=".ui.CameraActivity"
+            android:exported="false"
+            android:label="摄像头录像" />
+
+        <service
+            android:name=".service.CameraRecordingService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="dataSync|specialUse">
+
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Record RTSP video from a local-network camera into local storage" />
+        </service>
+
+        <provider
+            android:name=".camera.RecordingContentProvider"
+            android:authorities="${applicationId}.recording"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
         <receiver
             android:name=".receiver.BootReceiver"
             android:enabled="true"

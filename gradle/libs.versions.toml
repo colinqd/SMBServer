@@ -13,8 +13,16 @@ coroutines = "1.7.3"
 junit = "4.13.2"
 junitVersion = "1.1.5"
 espressoCore = "3.5.1"
+media3 = "1.4.1"
+mp4parser = "1.9.56"
 
 [libraries]
+media3-common = { group = "androidx.media3", name = "media3-common", version.ref = "media3" }
+media3-container = { group = "androidx.media3", name = "media3-container", version.ref = "media3" }
+mp4parser-isoparser = { group = "org.mp4parser", name = "isoparser", version.ref = "mp4parser" }
+mp4parser-muxer = { group = "org.mp4parser", name = "muxer", version.ref = "mp4parser" }
+aspectjrt = { group = "org.aspectj", name = "aspectjrt", version = "1.9.7" }
+slf4j-api = { group = "org.slf4j", name = "slf4j-api", version = "1.7.36" }
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
 androidx-appcompat = { group = "androidx.appcompat", name = "appcompat", version.ref = "appcompat" }
 androidx-activity-ktx = { group = "androidx.activity", name = "activity-ktx", version.ref = "activity" }
