@@ -25,4 +25,5 @@ __pycache__/
 !app/src/main/res/**/*.xml
 !app/src/main/AndroidManifest.xml
 *.png
+!app/src/main/res/**/*.png
 build-*.log
